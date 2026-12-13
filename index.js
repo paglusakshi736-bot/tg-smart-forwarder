@@ -35,20 +35,17 @@ const OWNER_ID = String(process.env.OWNER_ID);
 const MONGO_URI = process.env.MONGO_URI;
 const PUBLIC_MODE = process.env.PUBLIC_MODE === 'true';
 
-// Dynamic Session Map (Future Multi-User Ready)
 const userClients = new Map();
 const bot = new Telegraf(BOT_TOKEN);
 const wizardState = new Map();
-const pendingLogins = new Map(); // इन-ऐप OTP लॉग-इन के लिए
+const pendingLogins = new Map();
 
-// Express सर्वर (Render Free Tier पर पोर्ट खुला रखने के लिए)
 const app = express();
 const PORT = process.env.PORT || 3000;
 app.get('/', (req, res) => res.send('🚀 Smart Auto-Forwarder Pro v5.0 चालू है!'));
 app.listen(PORT, () => {
   console.log(`🌐 Web Server पोर्ट ${PORT} पर चालू है`);
 
-  // हर 10 मिनट का ऑटो सेल्फ़-पिंग (Self-Ping)
   const selfUrl = process.env.RENDER_EXTERNAL_URL || process.env.APP_URL;
   if (selfUrl) {
     setInterval(() => {
@@ -60,11 +57,10 @@ app.listen(PORT, () => {
         .on('error', (err) => {
           console.error('⚠️ Self-Ping Error:', err.message);
         });
-    }, 10 * 60 * 1000); // हर 10 मिनट में
+    }, 10 * 60 * 1000);
   }
 });
 
-// एक्सेस कंट्रोल (Gatekeeper)
 async function checkAccess(ctx, next) {
   const uid = String(ctx.from?.id || '');
   if (!uid) return;
@@ -81,10 +77,8 @@ async function checkAccess(ctx, next) {
 
 bot.use(checkAccess);
 
-// Live Album Buffer
 const liveAlbumBuffer = new Map();
 
-// Userbot क्लाइंट स्टार्ट करने का फ़ंक्शन
 async function startUserClient(ownerId, sessionString) {
   if (!sessionString) return null;
   if (userClients.has(ownerId)) {
@@ -99,7 +93,6 @@ async function startUserClient(ownerId, sessionString) {
   userClients.set(ownerId, client);
   console.log(`✅ [${ownerId}] Userbot सफलतापूर्वक लॉग-इन हो गया!`);
 
-  // भविष्य की नई पोस्ट (Live Posts) सुनने वाला हैंडलर
   client.addEventHandler(async (event) => {
     try {
       const msg = event.message;
@@ -140,12 +133,10 @@ async function startUserClient(ownerId, sessionString) {
     }
   }, new NewMessage({}));
 
-  // बैकग्राउंड Queue Worker शुरू करें
   runOwnerBackgroundWorker(ownerId, (id) => userClients.get(id));
   return client;
 }
 
-// Smart Grouping + Reply-Mention के साथ नई पोस्ट भेजना
 async function handleLiveForChannel(client, ownerId, chDoc, messages) {
   const recentTargetMsgs = await client.getMessages(chDoc.targetId, { limit: 1 });
   const latestTargetId = recentTargetMsgs?.[0]?.id || null;
@@ -156,7 +147,7 @@ async function handleLiveForChannel(client, ownerId, chDoc, messages) {
     ownerId,
     channelDoc: chDoc,
     messages,
-    filterRule: chDoc.futureFilter,
+    filterRule: chDoc.futureFilter || 'all',
     isOldPass1: false,
     needHeader
   });
@@ -170,9 +161,9 @@ bot.start(async (ctx) => {
   const isConnected = userClients.has(uid);
 
   const menuText =
-    `🤖 **Smart Auto-Forwarder Pro v5.0**\n` +
-    `📡 **Userbot स्टेटस:** ${isConnected ? '🟢 Connected' : '🔴 Not Logged In (/login दबाएं)'}\n\n` +
-    `📌 **मुख्य कमांड्स:**\n` +
+    `🤖 Smart Auto-Forwarder Pro v5.0\n` +
+    `📡 Userbot स्टेटस: ${isConnected ? '🟢 Connected' : '🔴 Not Logged In (/login दबाएं)'}\n\n` +
+    `📌 मुख्य कमांड्स:\n` +
     `• /login — अपने टेलीग्राम अकाउंट से इन-ऐप OTP लॉग-इन करें\n` +
     `• /add — नया Source और Target चैनल जोड़ें\n` +
     `• /manage — जुड़े हुए चैनलों को देखें और एडिट करें\n` +
@@ -184,20 +175,17 @@ bot.start(async (ctx) => {
     `• /reindex — Target चैनल से डेटाबेस दोबारा तैयार करें\n` +
     `• /stopall और /startall — पूरे सिस्टम को रोकें या चालू करें`;
 
-  await ctx.reply(menuText, { parse_mode: 'Markdown' });
+  await ctx.reply(menuText);
 });
 
-// 0. इन-ऐप OTP /login कमांड (सीधे टेलीग्राम से Session String जनरेट करने के लिए)
 bot.command('login', async (ctx) => {
   const uid = String(ctx.from.id);
   wizardState.set(uid, { step: 'login_phone' });
   await ctx.reply(
-    '📱 **Userbot लॉग-इन शुरू**\n\nकृपया अपना सेकेंडरी टेलीग्राम मोबाइल नंबर देश के कोड के साथ भेजें (जैसे: `+919876543210`):',
-    { parse_mode: 'Markdown' }
+    '📱 Userbot लॉग-इन शुरू\n\nकृपया अपना सेकेंडरी टेलीग्राम मोबाइल नंबर देश के कोड के साथ भेजें (जैसे: +919876543210):'
   );
 });
 
-// 1. /add विजार्ड
 bot.command('add', async (ctx) => {
   const uid = String(ctx.from.id);
   if (!userClients.has(uid)) {
@@ -205,27 +193,23 @@ bot.command('add', async (ctx) => {
   }
   wizardState.set(uid, { step: 'source' });
   await ctx.reply(
-    '1️⃣ **Source Channel / Group** की ID (जैसे `-100123456789`) या पब्लिक `@username` भेजें:\n*(ध्यान रहे: आपका सेकेंडरी अकाउंट उस चैनल में जॉइन होना चाहिए)*',
-    { parse_mode: 'Markdown' }
+    '1️⃣ Source Channel / Group की ID (जैसे -100123456789) या पब्लिक @username भेजें:\n(ध्यान रहे: आपका सेकेंडरी अकाउंट उस चैनल में जॉइन होना चाहिए)'
   );
 });
 
-// 2. /setfooter
 bot.command('setfooter', async (ctx) => {
   const uid = String(ctx.from.id);
   wizardState.set(uid, { step: 'footer_main' });
-  await ctx.reply('🔗 अपना **Main Channel Link** या `@username` भेजें (हटाने के लिए `none` लिखें):');
+  await ctx.reply('🔗 अपना Main Channel Link या @username भेजें (हटाने के लिए none लिखें):');
 });
 
-// 3. /setbackup
 bot.command('setbackup', async (ctx) => {
   const uid = String(ctx.from.id);
   if (uid !== OWNER_ID) return ctx.reply('⛔ यह सुविधा केवल Owner के लिए है।');
   wizardState.set(uid, { step: 'backup_vault' });
-  await ctx.reply('🔐 अपने **Private Backup Vault Channel** की ID भेजें (जैसे `-100987654321`):');
+  await ctx.reply('🔐 अपने Private Backup Vault Channel की ID भेजें (जैसे -100987654321):');
 });
 
-// टेक्स्ट इनपुट हैंडलर (Login + विजार्ड के लिए)
 bot.on('text', async (ctx, next) => {
   const uid = String(ctx.from.id);
   const state = wizardState.get(uid);
@@ -235,7 +219,6 @@ bot.on('text', async (ctx, next) => {
   const client = userClients.get(uid);
 
   try {
-    // --- इन-ऐप /login स्टेप्स ---
     if (state.step === 'login_phone') {
       const phone = text.replace(/\s+/g, '');
       await ctx.reply('⏳ Telegram को OTP भेजने का अनुरोध किया जा रहा है...');
@@ -253,8 +236,8 @@ bot.on('text', async (ctx, next) => {
       pendingLogins.set(uid, { tempClient, phone, phoneCodeHash });
       state.step = 'login_otp';
       return ctx.reply(
-        '📩 आपके टेलीग्राम ऐप पर **5 अंकों का OTP कोड** आया होगा।\n\n' +
-        '⚠️ **ज़रूरी:** कोड को **स्पेस लगाकर** भेजें (जैसे अगर कोड `12345` है, तो `1 2 3 4 5` लिखकर भेजें), वरना Telegram सुरक्षा के लिए कोड को ब्लॉक कर देता है:'
+        '📩 आपके टेलीग्राम ऐप पर 5 अंकों का OTP कोड आया होगा।\n\n' +
+        '⚠️ ज़रूरी: कोड को स्पेस लगाकर भेजें (जैसे अगर कोड 12345 है, तो 1 2 3 4 5 लिखकर भेजें):'
       );
     }
 
@@ -283,13 +266,11 @@ bot.on('text', async (ctx, next) => {
         wizardState.delete(uid);
         await startUserClient(uid, sessionStr);
 
-        return ctx.reply(
-          '🎉 **लॉग-इन सफल हो गया!**\n\nआपका सेशन डेटाबेस में सुरक्षित सेव हो गया है। अब आप /add दबाकर चैनल जोड़ सकते हैं!'
-        );
+        return ctx.reply('🎉 लॉग-इन सफल हो गया! अब आप /add दबाकर चैनल जोड़ सकते हैं!');
       } catch (err) {
         if (err.message && err.message.includes('SESSION_PASSWORD_NEEDED')) {
           state.step = 'login_2fa';
-          return ctx.reply('🔐 इस अकाउंट पर **Two-Step Verification (2FA) पासवर्ड** लगा है। कृपया अपना पासवर्ड भेजें:');
+          return ctx.reply('🔐 कृपया अपना Two-Step Verification (2FA) पासवर्ड भेजें:');
         }
         throw err;
       }
@@ -315,10 +296,9 @@ bot.on('text', async (ctx, next) => {
       wizardState.delete(uid);
       await startUserClient(uid, sessionStr);
 
-      return ctx.reply('🎉 **2FA पासवर्ड के साथ लॉग-इन सफल हो गया!** अब आप /add दबाकर चैनल जोड़ सकते हैं!');
+      return ctx.reply('🎉 2FA पासवर्ड के साथ लॉग-इन सफल हो गया! अब /add दबाएं।');
     }
 
-    // --- /add विजार्ड ---
     if (state.step === 'source') {
       if (!client) return ctx.reply('❌ Userbot कनेक्ट नहीं है। कृपया /login करें।');
       const entity = await client.getEntity(text);
@@ -327,20 +307,20 @@ bot.on('text', async (ctx, next) => {
       state.sourceTitle = entity.title || 'Source Channel';
       state.sourceUsername = entity.username || '';
       state.step = 'header';
-      return ctx.reply(`✅ Source मिला: **${state.sourceTitle}**\n\n2️⃣ इस चैनल के लिए **Unique Header Name** क्या भेजना है? (जैसे: \`🎬 Stranger Things S1\`)`, { parse_mode: 'Markdown' });
+      return ctx.reply(`✅ Source मिला: ${state.sourceTitle}\n\n2️⃣ इस चैनल के लिए Unique Header Name क्या भेजना है? (जैसे: 🎬 Stranger Things S1)`);
     }
 
     if (state.step === 'header') {
       state.headerName = text;
       state.step = 'shortcode';
-      return ctx.reply('3️⃣ सीक्वेंस के लिए 2 से 4 अक्षरों का **Short Unique Code** लिखें (जैसे: `ST1` या `MOV`):');
+      return ctx.reply('3️⃣ सीक्वेंस के लिए 2 से 4 अक्षरों का Short Unique Code लिखें (जैसे: ST1 या MOV):');
     }
 
     if (state.step === 'shortcode') {
       state.shortCode = text.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6) || 'CH1';
       state.step = 'use_seq';
       return ctx.reply(
-        `4️⃣ क्या हर पोस्ट पर सीक्वेंस नंबर (\`#${state.shortCode}-1\`, \`#${state.shortCode}-2\`...) लगाना है?`,
+        `4️⃣ क्या हर पोस्ट पर सीक्वेंस नंबर (#${state.shortCode}-1, #${state.shortCode}-2...) लगाना है?`,
         Markup.inlineKeyboard([
           [Markup.button.callback('✅ हाँ, चालू करें', 'wiz_seq_yes'), Markup.button.callback('❌ नहीं, बंद रखें', 'wiz_seq_no')]
         ])
@@ -353,7 +333,7 @@ bot.on('text', async (ctx, next) => {
       state.targetId = fullId;
       state.step = 'old_filter';
       return ctx.reply(
-        '6️⃣ **पुराने डेटा (Old Posts)** में से क्या-क्या उठाना है?',
+        '6️⃣ पुराने डेटा (Old Posts) में से क्या-क्या उठाना है?',
         Markup.inlineKeyboard([
           [Markup.button.callback('🎥 सिर्फ़ Video', 'wiz_old_video'), Markup.button.callback('🖼 सिर्फ़ Photo', 'wiz_old_photo')],
           [Markup.button.callback('📁 सिर्फ़ File', 'wiz_old_file'), Markup.button.callback('🎥+🖼 Video + Photo', 'wiz_old_video_photo')],
@@ -362,17 +342,16 @@ bot.on('text', async (ctx, next) => {
       );
     }
 
-    // --- /setfooter विजार्ड ---
     if (state.step === 'footer_main') {
       await Setting.updateOne({ ownerId: uid }, { mainChannelLink: text === 'none' ? '' : text }, { upsert: true });
       state.step = 'footer_backup';
-      return ctx.reply('🔄 अब अपना **Backup Channel Link** भेजें (हटाने के लिए `none` लिखें):');
+      return ctx.reply('🔄 अब अपना Backup Channel Link भेजें (हटाने के लिए none लिखें):');
     }
 
     if (state.step === 'footer_backup') {
       await Setting.updateOne({ ownerId: uid }, { backupChannelLink: text === 'none' ? '' : text });
       state.step = 'footer_blacklist';
-      return ctx.reply('🚫 यदि कैप्शन से कुछ खास शब्द हटाने हैं (Blacklist), तो कॉमा लगाकर लिखें (जैसे: `Downloaded from, @xyz, Promo`) या `none` लिखें:');
+      return ctx.reply('🚫 यदि कैप्शन से कुछ खास शब्द हटाने हैं (Blacklist), तो कॉमा लगाकर लिखें या none लिखें:');
     }
 
     if (state.step === 'footer_blacklist') {
@@ -382,34 +361,31 @@ bot.on('text', async (ctx, next) => {
       return ctx.reply('✅ आपका कस्टम फुटर और Blacklist शब्द सफलतापूर्वक सेव हो गए हैं!');
     }
 
-    // --- /setbackup विजार्ड ---
     if (state.step === 'backup_vault') {
       await Setting.updateOne({ ownerId: uid }, { backupVaultId: text }, { upsert: true });
       wizardState.delete(uid);
-      return ctx.reply(`✅ Private Backup Vault सेट हो गया: \`${text}\``, { parse_mode: 'Markdown' });
+      return ctx.reply(`✅ Private Backup Vault सेट हो गया: ${text}`);
     }
 
-    // --- Custom Size Limit इनपुट ---
     if (state.step === 'custom_size') {
       const mb = parseInt(text, 10);
-      if (isNaN(mb) || mb < 1) return ctx.reply('❌ कृपया सही नंबर (MB में) लिखें, जैसे `750`:');
+      if (isNaN(mb) || mb < 1) return ctx.reply('❌ कृपया सही नंबर (MB में) लिखें, जैसे 750:');
       await Channel.findByIdAndUpdate(state.channelId, { maxSizeMB: mb });
       wizardState.delete(uid);
-      return ctx.reply(`✅ Custom Size Limit **${mb} MB** सेट कर दी गई है!`, { parse_mode: 'Markdown' });
+      return ctx.reply(`✅ Custom Size Limit ${mb} MB सेट कर दी गई है!`);
     }
   } catch (err) {
     return ctx.reply(`❌ त्रुटि: ${err.message}\nकृपया सही जानकारी भेजें या दोबारा प्रयास करें।`);
   }
 });
 
-// विजार्ड के Inline बटन हैंडलर
 bot.action(/^wiz_seq_(yes|no)$/, async (ctx) => {
   const uid = String(ctx.from.id);
   const state = wizardState.get(uid);
   if (!state) return ctx.answerCbQuery('सेशन समाप्त हो गया, /add दोबारा चलाएं।');
   state.useSequence = ctx.match[1] === 'yes';
   state.step = 'target';
-  await ctx.editMessageText('5️⃣ अब **Target Channel** की ID (जहाँ पोस्ट भेजनी है) या `@username` भेजें:');
+  await ctx.editMessageText('5️⃣ अब Target Channel की ID (जहाँ पोस्ट भेजनी है) या @username भेजें:');
 });
 
 bot.action(/^wiz_old_(.+)$/, async (ctx) => {
@@ -419,7 +395,7 @@ bot.action(/^wiz_old_(.+)$/, async (ctx) => {
   state.oldFilter = ctx.match[1];
   state.step = 'future_filter';
   await ctx.editMessageText(
-    '7️⃣ **भविष्य में आने वाली नई पोस्ट (Live Posts)** के लिए क्या नियम रखना है?',
+    '7️⃣ भविष्य में आने वाली नई पोस्ट (Live Posts) के लिए क्या नियम रखना है?',
     Markup.inlineKeyboard([
       [Markup.button.callback('🎥 सिर्फ़ Video', 'wiz_fut_video'), Markup.button.callback('🖼 सिर्फ़ Photo', 'wiz_fut_photo')],
       [Markup.button.callback('📁 सिर्फ़ File', 'wiz_fut_file'), Markup.button.callback('🎥+🖼 Video + Photo', 'wiz_fut_video_photo')],
@@ -435,7 +411,7 @@ bot.action(/^wiz_fut_(.+)$/, async (ctx) => {
   state.futureFilter = ctx.match[1];
   state.step = 'restricted_mode';
   await ctx.editMessageText(
-    '8️⃣ यदि सोर्स चैनल में **Forwarding बंद (Restricted)** हो, तो बॉट क्या करे?',
+    '8️⃣ यदि सोर्स चैनल में Forwarding बंद (Restricted) हो, तो बॉट क्या करे?',
     Markup.inlineKeyboard([
       [Markup.button.callback('⏭ Auto-Skip (छोड़ दें)', 'wiz_res_auto_skip')],
       [Markup.button.callback('📥 Small Files Only (लिमिट तक)', 'wiz_res_small_only')],
@@ -458,22 +434,21 @@ bot.action(/^wiz_res_(.+)$/, async (ctx) => {
     targetId: state.targetId,
     headerName: state.headerName,
     shortCode: state.shortCode,
-    useSequence: state.useSequence,
-    oldFilter: state.oldFilter,
-    futureFilter: state.futureFilter,
+    useSequence: state.useSequence !== undefined ? state.useSequence : true,
+    oldFilter: state.oldFilter || 'all',
+    futureFilter: state.futureFilter || 'all',
     restrictedMode: state.restrictedMode,
     maxSizeMB: state.restrictedMode === 'full_download' ? 2000 : 500
   });
 
   wizardState.delete(uid);
   await ctx.editMessageText(
-    `🎉 **चैनल सफलतापूर्वक जुड़ गया है!**\n\n` +
-    `• **Source:** ${newCh.sourceTitle}\n` +
-    `• **Tag:** \`#${newCh.shortCode}\`\n` +
-    `• **Target:** \`${newCh.targetId}\`\n` +
-    `• **Restricted Mode:** ${newCh.restrictedMode} (Limit: ${newCh.maxSizeMB}MB)\n\n` +
-    `⚙️ बैकग्राउंड कतार (Queue) अपने-आप शुरू हो गई है। प्रोग्रेस देखने के लिए /status दबाएं।`,
-    { parse_mode: 'Markdown' }
+    `🎉 चैनल सफलतापूर्वक जुड़ गया है!\n\n` +
+    `• Source: ${newCh.sourceTitle}\n` +
+    `• Tag: #${newCh.shortCode}\n` +
+    `• Target: ${newCh.targetId}\n` +
+    `• Restricted Mode: ${newCh.restrictedMode} (Limit: ${newCh.maxSizeMB}MB)\n\n` +
+    `⚙️ बैकग्राउंड कतार (Queue) अपने-आप शुरू हो गई है। प्रोग्रेस देखने के लिए /status दबाएं।`
   );
 });
 
@@ -492,10 +467,7 @@ bot.command('manage', async (ctx) => {
     )
   ]);
 
-  await ctx.reply('⚙️ **अपने जुड़े हुए चैनलों को मैनेज करें (किसी एक पर क्लिक करें):**', {
-    parse_mode: 'Markdown',
-    ...Markup.inlineKeyboard(buttons)
-  });
+  await ctx.reply('⚙️ अपने जुड़े हुए चैनलों को मैनेज करें (किसी एक पर क्लिक करें):', Markup.inlineKeyboard(buttons));
 });
 
 bot.action(/^mng_open_(.+)$/, async (ctx) => {
@@ -503,16 +475,16 @@ bot.action(/^mng_open_(.+)$/, async (ctx) => {
   if (!ch) return ctx.answerCbQuery('चैनल नहीं मिला।');
 
   const info =
-    `🛠 **चैनल सेटिंग्स: ${ch.sourceTitle}**\n` +
-    `• **Short Code:** \`#${ch.shortCode}\` | **Sequence:** ${ch.useSequence ? `ON (${ch.currentSequence})` : 'OFF'}\n` +
-    `• **Target ID:** \`${ch.targetId}\`\n` +
-    `• **Old / Future Filter:** ${ch.oldFilter} / ${ch.futureFilter}\n` +
-    `• **Restricted Mode:** ${ch.restrictedMode} | **Size Limit:** ${ch.maxSizeMB} MB\n` +
-    `• **कुल फ़ॉरवर्ड:** ${ch.totalForwarded} पोस्ट`;
+    `🛠 चैनल सेटिंग्स: ${ch.sourceTitle}\n` +
+    `• Short Code: #${ch.shortCode} | Sequence: ${ch.useSequence ? `ON (${ch.currentSequence})` : 'OFF'}\n` +
+    `• Target ID: ${ch.targetId}\n` +
+    `• Old / Future Filter: ${ch.oldFilter || 'all'} / ${ch.futureFilter || 'all'}\n` +
+    `• Restricted Mode: ${ch.restrictedMode} | Size Limit: ${ch.maxSizeMB} MB\n` +
+    `• कुल फ़ॉरवर्ड: ${ch.totalForwarded} पोस्ट`;
 
-  await ctx.editMessageText(info, {
-    parse_mode: 'Markdown',
-    ...Markup.inlineKeyboard([
+  await ctx.editMessageText(
+    info,
+    Markup.inlineKeyboard([
       [
         Markup.button.callback(ch.isPaused ? '▶️ Resume करें' : '⏸ Pause करें', `mng_toggle_${ch._id}`),
         Markup.button.callback('🔢 Seq Reset (0)', `mng_seqreset_${ch._id}`)
@@ -527,7 +499,7 @@ bot.action(/^mng_open_(.+)$/, async (ctx) => {
         Markup.button.callback('🗑 चैनल हटाएं', `mng_del_${ch._id}`)
       ]
     ])
-  });
+  );
 });
 
 bot.action(/^mng_toggle_(.+)$/, async (ctx) => {
@@ -536,7 +508,7 @@ bot.action(/^mng_toggle_(.+)$/, async (ctx) => {
   ch.isPaused = !ch.isPaused;
   await ch.save();
   await ctx.answerCbQuery(ch.isPaused ? 'चैनल पॉज़ कर दिया गया' : 'चैनल चालू कर दिया गया');
-  return ctx.editMessageText(`✅ **${ch.sourceTitle}** अब ${ch.isPaused ? '⏸ Paused' : '▶️ Active'} है। /manage से वापस देखें।`, { parse_mode: 'Markdown' });
+  return ctx.editMessageText(`✅ ${ch.sourceTitle} अब ${ch.isPaused ? '⏸ Paused' : '▶️ Active'} है। /manage से वापस देखें।`);
 });
 
 bot.action(/^mng_seqreset_(.+)$/, async (ctx) => {
@@ -554,7 +526,7 @@ bot.action(/^mng_lim_(.+)_(\d+)$/, async (ctx) => {
 bot.action(/^mng_customlim_(.+)$/, async (ctx) => {
   const uid = String(ctx.from.id);
   wizardState.set(uid, { step: 'custom_size', channelId: ctx.match[1] });
-  await ctx.reply('📏 अपनी मनपसंद अधिकतम **Size Limit (MB में)** लिखकर भेजें (जैसे `750` या `1500`):');
+  await ctx.reply('📏 अपनी मनपसंद अधिकतम Size Limit (MB में) लिखकर भेजें (जैसे 750 या 1500):');
 });
 
 bot.action(/^mng_del_(.+)$/, async (ctx) => {
@@ -564,31 +536,35 @@ bot.action(/^mng_del_(.+)$/, async (ctx) => {
 
 // 5. /status लाइव प्रोग्रेस और Skip बटन
 bot.command('status', async (ctx) => {
-  const uid = String(ctx.from.id);
-  const st = getOwnerLiveStatus(uid);
-  const pendingPass2 = await ReservedTask.countDocuments({ ownerId: uid, status: 'pending' });
-  const failedCount = await FailedPost.countDocuments({ ownerId: uid });
+  try {
+    const uid = String(ctx.from.id);
+    const st = getOwnerLiveStatus(uid);
+    const pendingPass2 = await ReservedTask.countDocuments({ ownerId: uid, status: 'pending' });
+    const failedCount = await FailedPost.countDocuments({ ownerId: uid });
 
-  let msg =
-    `📊 **लाइव सिस्टम स्टेटस**\n\n` +
-    `• **वर्तमान कार्य:** ${st.activeTask}\n` +
-    `• **चैनल:** ${st.channelTitle}\n` +
-    `• **विवरण:** ${st.passInfo}\n` +
-    `• **Pass 2 कतार (Restricted):** ${pendingPass2} फ़ाइलें बाकी\n` +
-    `• **Failed पोस्ट्स:** ${failedCount} (/failed से देखें)\n`;
+    let msg =
+      `📊 लाइव सिस्टम स्टेटस\n\n` +
+      `• वर्तमान कार्य: ${st.activeTask}\n` +
+      `• चैनल: ${st.channelTitle}\n` +
+      `• विवरण: ${st.passInfo}\n` +
+      `• Pass 2 कतार (Restricted): ${pendingPass2} फ़ाइलें बाकी\n` +
+      `• Failed पोस्ट्स: ${failedCount} (/failed से देखें)\n`;
 
-  if (st.cooldownSeconds > 0) {
-    msg += `\n⏳ **Telegram Cooldown:** ${st.cooldownSeconds} सेकंड बाकी...`;
+    if (st.cooldownSeconds > 0) {
+      msg += `\n⏳ Telegram Cooldown: ${st.cooldownSeconds} सेकंड बाकी...`;
+    }
+    if (st.isDownloading) {
+      msg += `\n📥 डाउनलोड प्रोग्रेस: ${st.progressPercent}% पूरा`;
+    }
+
+    const buttons = st.isDownloading
+      ? Markup.inlineKeyboard([[Markup.button.callback('⏭ इस फ़ाइल को Skip करें', 'skip_current_dl')]])
+      : undefined;
+
+    await ctx.reply(msg, buttons);
+  } catch (err) {
+    await ctx.reply(`⚠️ Status Error: ${err.message}`);
   }
-  if (st.isDownloading) {
-    msg += `\n📥 **डाउनलोड प्रोग्रेस:** ${st.progressPercent}% पूरा`;
-  }
-
-  const buttons = st.isDownloading
-    ? Markup.inlineKeyboard([[Markup.button.callback('⏭ इस फ़ाइल को Skip करें', 'skip_current_dl')]])
-    : undefined;
-
-  await ctx.reply(msg, { parse_mode: 'Markdown', ...buttons });
 });
 
 bot.action('skip_current_dl', async (ctx) => {
@@ -607,21 +583,23 @@ bot.command('failed', async (ctx) => {
 
   for (const item of failedList) {
     const text =
-      `⚠️ **Failed Post**\n` +
-      `• **चैनल:** ${item.sourceTitle}\n` +
-      `• **Reserved Tag:** ${item.reservedSeqNumber ? `#${item.shortCode}-${item.reservedSeqNumber}` : 'N/A'}\n` +
-      `• **कारण:** ${item.reason}`;
+      `⚠️ Failed Post\n` +
+      `• चैनल: ${item.sourceTitle}\n` +
+      `• Reserved Tag: ${item.reservedSeqNumber ? `#${item.shortCode}-${item.reservedSeqNumber}` : 'N/A'}\n` +
+      `• कारण: ${item.reason}`;
 
-    await ctx.reply(text, {
-      parse_mode: 'Markdown',
-      ...Markup.inlineKeyboard([
+    await ctx.reply(
+      text,
+      Markup.inlineKeyboard(
         [
-          Markup.button.callback('🔄 Retry Now', `fail_retry_${item._id}`),
-          Markup.button.callback('🗑 Skip/हटाएं', `fail_del_${item._id}`)
-        ],
-        item.directLink ? [Markup.button.url('🔗 Open Post', item.directLink)] : []
-      ].filter((r) => r.length > 0))
-    });
+          [
+            Markup.button.callback('🔄 Retry Now', `fail_retry_${item._id}`),
+            Markup.button.callback('🗑 Skip/हटाएं', `fail_del_${item._id}`)
+          ],
+          item.directLink ? [Markup.button.url('🔗 Open Post', item.directLink)] : []
+        ].filter((r) => r.length > 0)
+      )
+    );
   }
 });
 
@@ -667,7 +645,7 @@ bot.action(/^fail_retry_(.+)$/, async (ctx) => {
       });
     }
     await FailedPost.findByIdAndDelete(item._id);
-    await ctx.editMessageText('✅ **Retry सफल रहा!** फ़ाइल अपलोड कर दी गई है।', { parse_mode: 'Markdown' });
+    await ctx.editMessageText('✅ Retry सफल रहा! फ़ाइल अपलोड कर दी गई है।');
   } catch (err) {
     await ctx.editMessageText(`❌ Retry फिर विफल रहा: ${err.message}`);
   }
@@ -718,7 +696,7 @@ bot.command('reindex', async (ctx) => {
       }
     }
   }
-  await ctx.reply(`✅ Re-index पूरा हुआ! कुल **${count}** पोस्ट्स डेटाबेस में रीस्टोर हो गई हैं।`, { parse_mode: 'Markdown' });
+  await ctx.reply(`✅ Re-index पूरा हुआ! कुल ${count} पोस्ट्स डेटाबेस में रीस्टोर हो गई हैं।`);
 });
 
 // 9. /stopall और /startall
@@ -734,11 +712,14 @@ bot.command('startall', async (ctx) => {
   await ctx.reply('▶️ सिस्टम दोबारा चालू कर दिया गया है!');
 });
 
-// मुख्य स्टार्टअप फ़ंक्शन
+// बॉट को क्रैश होने से बचाने के लिए ग्लोबल एरर हैंडलर
+bot.catch((err, ctx) => {
+  console.error('⚠️ Bot Error:', err.message);
+});
+
 async function bootstrap() {
   await connectDB(MONGO_URI);
 
-  // पहले से MongoDB में सेव सभी यूज़र्स/Owner के सेशन लोड करें
   const savedUsers = await User.find({ sessionString: { $ne: '' } });
   for (const u of savedUsers) {
     if (u.ownerId === OWNER_ID || (PUBLIC_MODE && u.isApproved)) {
@@ -746,7 +727,6 @@ async function bootstrap() {
     }
   }
 
-  // बैकअप के तौर पर यदि env में SESSION_STRING दी हो तो उसे भी चेक करें
   if (!userClients.has(OWNER_ID) && process.env.SESSION_STRING) {
     await startUserClient(OWNER_ID, process.env.SESSION_STRING);
   }
