@@ -1,0 +1,20 @@
+{
+  "name": "tg-smart-forwarder-pro",
+  "version": "5.0.0",
+  "description": "Multi-Tenant Telegram Auto-Forwarder with Two-Pass Queue, Stream-to-Disk & 3-Layer Backup Vault",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "fs-extra": "^11.2.0",
+    "mongoose": "^8.5.1",
+    "telegraf": "^4.16.3",
+    "telegram": "^2.24.14"
+  }
+}
