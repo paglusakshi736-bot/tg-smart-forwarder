@@ -1,0 +1,639 @@
+const fs = require('fs-extra');
+const path = require('path');
+const {
+  Setting,
+  Channel,
+  ReservedTask,
+  FailedPost,
+  Dedup,
+  Catalog
+} = require('./database');
+const {
+  groupMatchesFilter,
+  extractFileKey,
+  getMediaInfo,
+  buildFinalCaption,
+  safeTelegramCall
+} = require('./utils');
+
+const TEMP_DIR = path.join(__dirname, 'temp_downloads');
+fs.ensureDirSync(TEMP_DIR);
+
+// हर Owner का लाइव स्टेटस व Skip फ्लैग
+const ownerLiveStatus = new Map();
+const skipFlags = new Map();
+const activeWorkers = new Set();
+
+function getOwnerLiveStatus(ownerId) {
+  if (!ownerLiveStatus.has(ownerId)) {
+    ownerLiveStatus.set(ownerId, {
+      activeTask: 'Idle (कोई काम नहीं चल रहा)',
+      channelTitle: '-',
+      passInfo: '-',
+      isDownloading: false,
+      progressPercent: 0,
+      cooldownSeconds: 0
+    });
+  }
+  return ownerLiveStatus.get(ownerId);
+}
+
+function updateStatus(ownerId, patch) {
+  const current = getOwnerLiveStatus(ownerId);
+  ownerLiveStatus.set(ownerId, { ...current, ...patch });
+}
+
+function requestSkipCurrentFile(ownerId) {
+  const st = getOwnerLiveStatus(ownerId);
+  if (!st.isDownloading) return false;
+  skipFlags.set(ownerId, true);
+  return true;
+}
+
+// डायरेक्ट Telegram लिंक बनाना (Failed Post के लिए)
+function buildDirectPostLink(sourceId, sourceUsername, msgId) {
+  if (sourceUsername) {
+    return `https://t.me/${sourceUsername}/${msgId}`;
+  }
+  const cleanId = String(sourceId).replace(/^-100/, '');
+  return `https://t.me/c/${cleanId}/${msgId}`;
+}
+
+// 1. Target में जाने के बाद 3-Layer Backup Vault + Mini-App Catalog सेव करना
+async function saveToVaultAndCatalog({
+  client,
+  ownerId,
+  settings,
+  channelDoc,
+  sentMsgIds,
+  firstMediaInfo,
+  rawCaption,
+  seqNumber,
+  isRestrictedDownload
+}) {
+  if (!sentMsgIds || sentMsgIds.length === 0) return;
+
+  // Layer 1: Private Backup Vault में 1 सेकंड में कॉपी भेजें
+  if (settings?.backupVaultId) {
+    try {
+      await safeTelegramCall(() =>
+        client.forwardMessages(settings.backupVaultId, {
+          messages: sentMsgIds,
+          fromPeer: channelDoc.targetId,
+          dropAuthor: true
+        })
+      );
+    } catch (err) {
+      console.error('Backup Vault Forward Error:', err.message);
+    }
+  }
+
+  // Layer 2: Ultra-Light Mini-App Catalog (~150 Bytes/post)
+  const cleanLine = (rawCaption || '')
+    .split('\n')
+    .map((l) => l.trim())
+    .find((l) => l.length > 0);
+
+  const prefix =
+    channelDoc.useSequence && seqNumber ? `#${channelDoc.shortCode}-${seqNumber} ` : '';
+  const title = `${prefix}${cleanLine || channelDoc.headerName || 'Media'}`.slice(0, 80);
+
+  await Catalog.create({
+    ownerId,
+    msgIds: sentMsgIds,
+    cat: channelDoc.shortCode,
+    title,
+    meta: firstMediaInfo?.meta || (isRestrictedDownload ? 'V|0|0MB' : 'F|0|0MB')
+  });
+}
+
+// 2. Stream-to-Disk Restricted Download & Upload
+async function downloadAndUploadRestricted(client, channelDoc, messages, finalCaption, ownerId) {
+  skipFlags.set(ownerId, false);
+  const downloadedFiles = [];
+
+  try {
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i];
+      if (!m || !m.media) continue;
+
+      const ext = m.photo ? '.jpg' : '.mp4';
+      const filePath = path.join(TEMP_DIR, `${ownerId}_${Date.now()}_${i}${ext}`);
+
+      updateStatus(ownerId, {
+        isDownloading: true,
+        progressPercent: 0
+      });
+
+      await client.downloadMedia(m, {
+        outputFile: filePath,
+        progressCallback: (downloaded, total) => {
+          if (skipFlags.get(ownerId)) {
+            throw new Error('USER_SKIPPED_FILE');
+          }
+          if (total && Number(total) > 0) {
+            const pct = Math.min(99, Math.round((Number(downloaded) / Number(total)) * 100));
+            updateStatus(ownerId, { progressPercent: pct });
+          }
+        }
+      });
+
+      downloadedFiles.push(filePath);
+    }
+
+    if (downloadedFiles.length === 0) {
+      throw new Error('कोई डाउनलोड करने योग्य मीडिया नहीं मिला');
+    }
+
+    updateStatus(ownerId, { progressPercent: 100 });
+
+    const sent = await safeTelegramCall(
+      () =>
+        client.sendFile(channelDoc.targetId, {
+          file: downloadedFiles.length === 1 ? downloadedFiles[0] : downloadedFiles,
+          caption: finalCaption,
+          supportsStreaming: true
+        }),
+      (sec) => updateStatus(ownerId, { cooldownSeconds: sec })
+    );
+
+    const sentArr = Array.isArray(sent) ? sent : [sent];
+    return sentArr.map((x) => x.id).filter(Boolean);
+  } finally {
+    updateStatus(ownerId, { isDownloading: false, progressPercent: 0 });
+    for (const fp of downloadedFiles) {
+      await fs.remove(fp).catch(() => {});
+    }
+  }
+}
+
+// 3. एक पोस्ट या एल्बम ग्रुप को प्रोसेस करना (Pass 1 & Live दोनों के लिए)
+async function processMessageGroup({
+  client,
+  ownerId,
+  channelDoc,
+  messages,
+  filterRule,
+  isOldPass1,
+  needHeader
+}) {
+  if (!messages || messages.length === 0) return;
+  if (!groupMatchesFilter(messages, filterRule)) return;
+
+  const settings = await Setting.findOne({ ownerId });
+  if (settings?.isGlobalPaused || channelDoc.isPaused) return;
+
+  // डुप्लीकेट चेक
+  const firstMediaMsg = messages.find((m) => m.media) || messages[0];
+  const fileKey = extractFileKey(firstMediaMsg);
+  if (fileKey) {
+    const exists = await Dedup.findOne({
+      ownerId,
+      targetId: channelDoc.targetId,
+      fileKey
+    });
+    if (exists) return;
+  }
+
+  const rawCaption = messages.map((m) => m.message || '').find((t) => t.trim().length > 0) || '';
+  const mediaInfo = getMediaInfo(firstMediaMsg);
+  const totalSizeMB = messages.reduce((sum, m) => sum + getMediaInfo(m).sizeMB, 0);
+
+  // यदि इस चैनल के लिए Header भेजना ज़रूरी है
+  if (needHeader && channelDoc.headerName) {
+    const headerMsg = await safeTelegramCall(
+      () =>
+        client.sendMessage(channelDoc.targetId, {
+          message: `📌 **${channelDoc.headerName}**`,
+          replyTo: channelDoc.lastTargetMsgId || undefined
+        }),
+      (sec) => updateStatus(ownerId, { cooldownSeconds: sec })
+    );
+    if (headerMsg?.id) {
+      channelDoc.lastTargetMsgId = headerMsg.id;
+      await channelDoc.save();
+    }
+  }
+
+  // सीक्वेंस नंबर आवंटित करें
+  let seqNumber = null;
+  if (channelDoc.useSequence) {
+    channelDoc.currentSequence += 1;
+    seqNumber = channelDoc.currentSequence;
+    await channelDoc.save();
+  }
+
+  const isRestricted = Boolean(firstMediaMsg.noforwards || firstMediaMsg.chat?.noforwards);
+
+  // --- केस A: Restricted Content (Forwarding Off) ---
+  if (isRestricted) {
+    if (channelDoc.restrictedMode === 'auto_skip') {
+      if (channelDoc.useSequence && seqNumber) {
+        channelDoc.currentSequence -= 1;
+        await channelDoc.save();
+      }
+      return;
+    }
+
+    if (channelDoc.restrictedMode === 'small_only' && totalSizeMB > channelDoc.maxSizeMB) {
+      await FailedPost.create({
+        ownerId,
+        channelDbId: channelDoc._id,
+        sourceId: channelDoc.sourceId,
+        sourceTitle: channelDoc.sourceTitle,
+        sourceMsgIds: messages.map((m) => m.id),
+        directLink: buildDirectPostLink(
+          channelDoc.sourceId,
+          channelDoc.sourceUsername,
+          firstMediaMsg.id
+        ),
+        targetId: channelDoc.targetId,
+        reservedSeqNumber: seqNumber,
+        shortCode: channelDoc.shortCode,
+        useSequence: channelDoc.useSequence,
+        originalCaption: rawCaption,
+        reason: `फ़ाइल साइज़ (${Math.round(totalSizeMB)}MB) सेट लिमिट (${channelDoc.maxSizeMB}MB) से ज़्यादा है`
+      });
+      return;
+    }
+
+    // Pass 1 में नंबर रिजर्व करके Pass 2 कतार में डालें
+    if (isOldPass1) {
+      await ReservedTask.create({
+        ownerId,
+        channelDbId: channelDoc._id,
+        sourceId: channelDoc.sourceId,
+        sourceMsgIds: messages.map((m) => m.id),
+        targetId: channelDoc.targetId,
+        reservedSeqNumber: seqNumber || 0,
+        shortCode: channelDoc.shortCode,
+        useSequence: channelDoc.useSequence,
+        originalCaption: rawCaption,
+        fileSizeMB: totalSizeMB
+      });
+      return;
+    }
+
+    // Live Post में सीधे Restricted डाउनलोड करें
+    try {
+      const finalCaption = buildFinalCaption({
+        useSequence: channelDoc.useSequence,
+        shortCode: channelDoc.shortCode,
+        seqNumber,
+        isRestrictedDownload: true,
+        rawCaption,
+        settings
+      });
+
+      const sentIds = await downloadAndUploadRestricted(
+        client,
+        channelDoc,
+        messages,
+        finalCaption,
+        ownerId
+      );
+
+      if (sentIds.length > 0) {
+        channelDoc.lastTargetMsgId = sentIds[sentIds.length - 1];
+        channelDoc.totalForwarded += 1;
+        await channelDoc.save();
+
+        if (fileKey) {
+          await Dedup.create({ ownerId, targetId: channelDoc.targetId, fileKey }).catch(() => {});
+        }
+        await saveToVaultAndCatalog({
+          client,
+          ownerId,
+          settings,
+          channelDoc,
+          sentMsgIds: sentIds,
+          firstMediaInfo: mediaInfo,
+          rawCaption,
+          seqNumber,
+          isRestrictedDownload: true
+        });
+      }
+    } catch (err) {
+      await FailedPost.create({
+        ownerId,
+        channelDbId: channelDoc._id,
+        sourceId: channelDoc.sourceId,
+        sourceTitle: channelDoc.sourceTitle,
+        sourceMsgIds: messages.map((m) => m.id),
+        directLink: buildDirectPostLink(
+          channelDoc.sourceId,
+          channelDoc.sourceUsername,
+          firstMediaMsg.id
+        ),
+        targetId: channelDoc.targetId,
+        reservedSeqNumber: seqNumber,
+        shortCode: channelDoc.shortCode,
+        useSequence: channelDoc.useSequence,
+        originalCaption: rawCaption,
+        reason: err.message
+      });
+    }
+    return;
+  }
+
+  // --- केस B: Normal Fast Forward (Forwarding ON) ---
+  try {
+    const finalCaption = buildFinalCaption({
+      useSequence: channelDoc.useSequence,
+      shortCode: channelDoc.shortCode,
+      seqNumber,
+      isRestrictedDownload: false,
+      rawCaption,
+      settings
+    });
+
+    const mediaList = messages.filter((m) => m.media).map((m) => m.media);
+    const sent = await safeTelegramCall(
+      () =>
+        client.sendFile(channelDoc.targetId, {
+          file: mediaList.length === 1 ? mediaList[0] : mediaList,
+          caption: finalCaption
+        }),
+      (sec) => updateStatus(ownerId, { cooldownSeconds: sec })
+    );
+
+    const sentArr = Array.isArray(sent) ? sent : [sent];
+    const sentIds = sentArr.map((x) => x.id).filter(Boolean);
+
+    if (sentIds.length > 0) {
+      channelDoc.lastTargetMsgId = sentIds[sentIds.length - 1];
+      channelDoc.totalForwarded += 1;
+      await channelDoc.save();
+
+      if (fileKey) {
+        await Dedup.create({ ownerId, targetId: channelDoc.targetId, fileKey }).catch(() => {});
+      }
+      await saveToVaultAndCatalog({
+        client,
+        ownerId,
+        settings,
+        channelDoc,
+        sentMsgIds: sentIds,
+        firstMediaInfo: mediaInfo,
+        rawCaption,
+        seqNumber,
+        isRestrictedDownload: false
+      });
+    }
+  } catch (err) {
+    // यदि किसी वजह से डायरेक्ट फ़ॉरवर्ड फेल हो (जैसे चैनल अचानक Restricted हो जाए)
+    if (isOldPass1 && channelDoc.restrictedMode !== 'auto_skip') {
+      await ReservedTask.create({
+        ownerId,
+        channelDbId: channelDoc._id,
+        sourceId: channelDoc.sourceId,
+        sourceMsgIds: messages.map((m) => m.id),
+        targetId: channelDoc.targetId,
+        reservedSeqNumber: seqNumber || 0,
+        shortCode: channelDoc.shortCode,
+        useSequence: channelDoc.useSequence,
+        originalCaption: rawCaption,
+        fileSizeMB: totalSizeMB
+      });
+    } else {
+      await FailedPost.create({
+        ownerId,
+        channelDbId: channelDoc._id,
+        sourceId: channelDoc.sourceId,
+        sourceTitle: channelDoc.sourceTitle,
+        sourceMsgIds: messages.map((m) => m.id),
+        directLink: buildDirectPostLink(
+          channelDoc.sourceId,
+          channelDoc.sourceUsername,
+          firstMediaMsg.id
+        ),
+        targetId: channelDoc.targetId,
+        reservedSeqNumber: seqNumber,
+        shortCode: channelDoc.shortCode,
+        useSequence: channelDoc.useSequence,
+        originalCaption: rawCaption,
+        reason: err.message
+      });
+    }
+  }
+}
+
+// 4. मैसेज लिस्ट को एल्बम (groupedId) के हिसाब से एक साथ जोड़ना
+function groupMessagesByAlbum(rawMessages) {
+  const ordered = [...rawMessages].sort((a, b) => a.id - b.id);
+  const groups = [];
+  const albumMap = new Map();
+
+  for (const m of ordered) {
+    if (!m || !m.media) continue;
+    if (m.groupedId) {
+      const gKey = m.groupedId.toString();
+      if (!albumMap.has(gKey)) {
+        const arr = [];
+        albumMap.set(gKey, arr);
+        groups.push(arr);
+      }
+      albumMap.get(gKey).push(m);
+    } else {
+      groups.push([m]);
+    }
+  }
+  return groups;
+}
+
+// 5. बैकग्राउंड Two-Pass Queue Worker (एक के बाद एक चैनल और Pass 1 -> Pass 2)
+async function runOwnerBackgroundWorker(ownerId, getClientFn) {
+  if (activeWorkers.has(ownerId)) return;
+  activeWorkers.add(ownerId);
+
+  (async () => {
+    while (true) {
+      try {
+        const client = getClientFn(ownerId);
+        const settings = await Setting.findOne({ ownerId });
+
+        if (!client || settings?.isGlobalPaused) {
+          updateStatus(ownerId, {
+            activeTask: settings?.isGlobalPaused ? '⏸ Paused (/startall दबाएं)' : 'Idle',
+            channelTitle: '-',
+            passInfo: '-'
+          });
+          await new Promise((r) => setTimeout(r, 4000));
+          continue;
+        }
+
+        // --- चरण 1: पहले उन चैनलों का Pass 1 (Old Fast Forward) पूरा करें जो बाकी हैं ---
+        const pendingPass1Channel = await Channel.findOne({
+          ownerId,
+          isPaused: false,
+          oldPass1Done: false,
+          oldFilter: { $nin: ['off', 'skip'] }
+        }).sort({ createdAt: 1 });
+
+        if (pendingPass1Channel) {
+          updateStatus(ownerId, {
+            activeTask: '🚀 Pass 1: Fast Transfer (Old Posts)',
+            channelTitle: pendingPass1Channel.sourceTitle,
+            passInfo: `Tag: #${pendingPass1Channel.shortCode}`
+          });
+
+          let needHeader = pendingPass1Channel.lastProcessedOldMsgId === 0;
+
+          while (true) {
+            const freshCh = await Channel.findById(pendingPass1Channel._id);
+            const freshSet = await Setting.findOne({ ownerId });
+            if (!freshCh || freshCh.isPaused || freshSet?.isGlobalPaused) break;
+
+            const batch = await safeTelegramCall(
+              () =>
+                client.getMessages(freshCh.sourceId, {
+                  limit: 50,
+                  minId: freshCh.lastProcessedOldMsgId,
+                  reverse: true
+                }),
+              (sec) => updateStatus(ownerId, { cooldownSeconds: sec })
+            );
+
+            if (!batch || batch.length === 0) {
+              freshCh.oldPass1Done = true;
+              await freshCh.save();
+              break;
+            }
+
+            const groups = groupMessagesByAlbum(batch);
+            for (const grp of groups) {
+              await processMessageGroup({
+                client,
+                ownerId,
+                channelDoc: freshCh,
+                messages: grp,
+                filterRule: freshCh.oldFilter,
+                isOldPass1: true,
+                needHeader
+              });
+              needHeader = false;
+              await new Promise((r) => setTimeout(r, 1200));
+            }
+
+            const maxId = Math.max(...batch.map((m) => m.id));
+            freshCh.lastProcessedOldMsgId = maxId;
+            await freshCh.save();
+          }
+          continue;
+        }
+
+        // --- चरण 2: Pass 2 (Reserved Restricted Downloads) एक-एक करके पूरा करें ---
+        const nextTask = await ReservedTask.findOne({
+          ownerId,
+          status: 'pending'
+        }).sort({ createdAt: 1, reservedSeqNumber: 1 });
+
+        if (nextTask) {
+          const chDoc = await Channel.findById(nextTask.channelDbId);
+          if (!chDoc || chDoc.isPaused) {
+            await new Promise((r) => setTimeout(r, 3000));
+            continue;
+          }
+
+          updateStatus(ownerId, {
+            activeTask: '📥 Pass 2: Restricted Download',
+            channelTitle: chDoc.sourceTitle,
+            passInfo: `Reserved #${nextTask.shortCode}-${nextTask.reservedSeqNumber}`
+          });
+
+          try {
+            const msgs = await client.getMessages(nextTask.sourceId, {
+              ids: nextTask.sourceMsgIds
+            });
+            const validMsgs = (msgs || []).filter(Boolean);
+
+            const finalCaption = buildFinalCaption({
+              useSequence: nextTask.useSequence,
+              shortCode: nextTask.shortCode,
+              seqNumber: nextTask.reservedSeqNumber,
+              isRestrictedDownload: true,
+              rawCaption: nextTask.originalCaption,
+              settings
+            });
+
+            const sentIds = await downloadAndUploadRestricted(
+              client,
+              chDoc,
+              validMsgs,
+              finalCaption,
+              ownerId
+            );
+
+            if (sentIds.length > 0) {
+              chDoc.lastTargetMsgId = sentIds[sentIds.length - 1];
+              chDoc.totalForwarded += 1;
+              await chDoc.save();
+
+              const firstMediaMsg = validMsgs.find((m) => m.media) || validMsgs[0];
+              const fileKey = extractFileKey(firstMediaMsg);
+              if (fileKey) {
+                await Dedup.create({ ownerId, targetId: chDoc.targetId, fileKey }).catch(() => {});
+              }
+
+              await saveToVaultAndCatalog({
+                client,
+                ownerId,
+                settings,
+                channelDoc: chDoc,
+                sentMsgIds: sentIds,
+                firstMediaInfo: getMediaInfo(firstMediaMsg),
+                rawCaption: nextTask.originalCaption,
+                seqNumber: nextTask.reservedSeqNumber,
+                isRestrictedDownload: true
+              });
+            }
+
+            await ReservedTask.findByIdAndDelete(nextTask._id);
+          } catch (err) {
+            await FailedPost.create({
+              ownerId,
+              channelDbId: chDoc._id,
+              sourceId: nextTask.sourceId,
+              sourceTitle: chDoc.sourceTitle,
+              sourceMsgIds: nextTask.sourceMsgIds,
+              directLink: buildDirectPostLink(
+                nextTask.sourceId,
+                chDoc.sourceUsername,
+                nextTask.sourceMsgIds[0]
+              ),
+              targetId: nextTask.targetId,
+              reservedSeqNumber: nextTask.reservedSeqNumber,
+              shortCode: nextTask.shortCode,
+              useSequence: nextTask.useSequence,
+              originalCaption: nextTask.originalCaption,
+              reason: err.message
+            });
+            await ReservedTask.findByIdAndDelete(nextTask._id);
+          }
+          continue;
+        }
+
+        // जब कोई काम बाकी न हो
+        updateStatus(ownerId, {
+          activeTask: '🟢 Live Monitoring (नई पोस्ट का इंतज़ार)',
+          channelTitle: 'सभी सक्रिय चैनल',
+          passInfo: 'सब अप-टू-डेट है'
+        });
+        await new Promise((r) => setTimeout(r, 4000));
+      } catch (loopErr) {
+        console.error('Worker Loop Error:', loopErr.message);
+        await new Promise((r) => setTimeout(r, 5000));
+      }
+    }
+  })();
+}
+
+module.exports = {
+  getOwnerLiveStatus,
+  requestSkipCurrentFile,
+  processMessageGroup,
+  runOwnerBackgroundWorker,
+  downloadAndUploadRestricted,
+  saveToVaultAndCatalog
+};
+            
