@@ -1,5 +1,7 @@
 require('dotenv').config();
 const express = require('express');
+const https = require('https');
+const http = require('http');
 const { Telegraf, Markup } = require('telegraf');
 const { TelegramClient } = require('telegram');
 const { StringSession } = require('telegram/sessions');
@@ -43,7 +45,24 @@ const pendingLogins = new Map(); // इन-ऐप OTP लॉग-इन के �
 const app = express();
 const PORT = process.env.PORT || 3000;
 app.get('/', (req, res) => res.send('🚀 Smart Auto-Forwarder Pro v5.0 चालू है!'));
-app.listen(PORT, () => console.log(`🌐 Web Server पोर्ट ${PORT} पर चालू है`));
+app.listen(PORT, () => {
+  console.log(`🌐 Web Server पोर्ट ${PORT} पर चालू है`);
+
+  // हर 10 मिनट का ऑटो सेल्फ़-पिंग (Self-Ping)
+  const selfUrl = process.env.RENDER_EXTERNAL_URL || process.env.APP_URL;
+  if (selfUrl) {
+    setInterval(() => {
+      const clientLib = selfUrl.startsWith('https') ? https : http;
+      clientLib
+        .get(selfUrl, (res) => {
+          console.log(`🔄 Self-Ping सफल (Status: ${res.statusCode})`);
+        })
+        .on('error', (err) => {
+          console.error('⚠️ Self-Ping Error:', err.message);
+        });
+    }, 10 * 60 * 1000); // हर 10 मिनट में
+  }
+});
 
 // एक्सेस कंट्रोल (Gatekeeper)
 async function checkAccess(ctx, next) {
