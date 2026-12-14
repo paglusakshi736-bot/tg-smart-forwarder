@@ -73,7 +73,7 @@ async function saveToVaultAndCatalog({
 }) {
   if (!sentMsgIds || sentMsgIds.length === 0) return;
 
-  // Layer 1: Private Backup Vault में 1 सेकंड में कॉपी भेजें
+  // Layer 1: Private Backup Vault में सीधे forwardMessages से कॉपी भेजें (बिना दोबारा अपलोड किए)
   if (settings?.backupVaultId) {
     try {
       await safeTelegramCall(() =>
@@ -156,6 +156,7 @@ async function downloadAndUploadRestricted(client, channelDoc, messages, finalCa
         }),
       (sec) => updateStatus(ownerId, { cooldownSeconds: sec })
     );
+    updateStatus(ownerId, { cooldownSeconds: 0 });
 
     const sentArr = Array.isArray(sent) ? sent : [sent];
     return sentArr.map((x) => x.id).filter(Boolean);
@@ -177,11 +178,11 @@ async function processMessageGroup({
   isOldPass1,
   needHeader
 }) {
-  if (!messages || messages.length === 0) return;
-  if (!groupMatchesFilter(messages, filterRule)) return;
+  if (!messages || messages.length === 0) return false;
+  if (!groupMatchesFilter(messages, filterRule)) return false;
 
   const settings = await Setting.findOne({ ownerId });
-  if (settings?.isGlobalPaused || channelDoc.isPaused) return;
+  if (settings?.isGlobalPaused || channelDoc.isPaused) return false;
 
   // डुप्लीकेट चेक
   const firstMediaMsg = messages.find((m) => m.media) || messages[0];
@@ -192,7 +193,7 @@ async function processMessageGroup({
       targetId: channelDoc.targetId,
       fileKey
     });
-    if (exists) return;
+    if (exists) return false;
   }
 
   const rawCaption = messages.map((m) => m.message || '').find((t) => t.trim().length > 0) || '';
@@ -209,6 +210,7 @@ async function processMessageGroup({
         }),
       (sec) => updateStatus(ownerId, { cooldownSeconds: sec })
     );
+    updateStatus(ownerId, { cooldownSeconds: 0 });
     if (headerMsg?.id) {
       channelDoc.lastTargetMsgId = headerMsg.id;
       await channelDoc.save();
@@ -232,7 +234,7 @@ async function processMessageGroup({
         channelDoc.currentSequence -= 1;
         await channelDoc.save();
       }
-      return;
+      return false;
     }
 
     if (channelDoc.restrictedMode === 'small_only' && totalSizeMB > channelDoc.maxSizeMB) {
@@ -254,7 +256,7 @@ async function processMessageGroup({
         originalCaption: rawCaption,
         reason: `फ़ाइल साइज़ (${Math.round(totalSizeMB)}MB) सेट लिमिट (${channelDoc.maxSizeMB}MB) से ज़्यादा है`
       });
-      return;
+      return false;
     }
 
     // Pass 1 में नंबर रिजर्व करके Pass 2 कतार में डालें
@@ -271,7 +273,7 @@ async function processMessageGroup({
         originalCaption: rawCaption,
         fileSizeMB: totalSizeMB
       });
-      return;
+      return false;
     }
 
     // Live Post में सीधे Restricted डाउनलोड करें
@@ -312,6 +314,7 @@ async function processMessageGroup({
           seqNumber,
           isRestrictedDownload: true
         });
+        return true;
       }
     } catch (err) {
       await FailedPost.create({
@@ -333,7 +336,7 @@ async function processMessageGroup({
         reason: err.message
       });
     }
-    return;
+    return false;
   }
 
   // --- केस B: Normal Fast Forward (Forwarding ON) ---
@@ -356,6 +359,7 @@ async function processMessageGroup({
         }),
       (sec) => updateStatus(ownerId, { cooldownSeconds: sec })
     );
+    updateStatus(ownerId, { cooldownSeconds: 0 });
 
     const sentArr = Array.isArray(sent) ? sent : [sent];
     const sentIds = sentArr.map((x) => x.id).filter(Boolean);
@@ -379,6 +383,7 @@ async function processMessageGroup({
         seqNumber,
         isRestrictedDownload: false
       });
+      return true;
     }
   } catch (err) {
     // यदि किसी वजह से डायरेक्ट फ़ॉरवर्ड फेल हो (जैसे चैनल अचानक Restricted हो जाए)
@@ -416,6 +421,7 @@ async function processMessageGroup({
       });
     }
   }
+  return false;
 }
 
 // 4. मैसेज लिस्ट को एल्बम (groupedId) के हिसाब से एक साथ जोड़ना
@@ -441,10 +447,12 @@ function groupMessagesByAlbum(rawMessages) {
   return groups;
 }
 
-// 5. बैकग्राउंड Two-Pass Queue Worker (एक के बाद एक चैनल और Pass 1 -> Pass 2)
+// 5. बैकग्राउंड Two-Pass Queue Worker (Anti-Flood Safe Speed के साथ)
 async function runOwnerBackgroundWorker(ownerId, getClientFn) {
   if (activeWorkers.has(ownerId)) return;
   activeWorkers.add(ownerId);
+
+  let sentCounterSinceBreak = 0;
 
   (async () => {
     while (true) {
@@ -487,12 +495,13 @@ async function runOwnerBackgroundWorker(ownerId, getClientFn) {
             const batch = await safeTelegramCall(
               () =>
                 client.getMessages(freshCh.sourceId, {
-                  limit: 50,
+                  limit: 40,
                   minId: freshCh.lastProcessedOldMsgId,
                   reverse: true
                 }),
               (sec) => updateStatus(ownerId, { cooldownSeconds: sec })
             );
+            updateStatus(ownerId, { cooldownSeconds: 0 });
 
             if (!batch || batch.length === 0) {
               freshCh.oldPass1Done = true;
@@ -502,7 +511,7 @@ async function runOwnerBackgroundWorker(ownerId, getClientFn) {
 
             const groups = groupMessagesByAlbum(batch);
             for (const grp of groups) {
-              await processMessageGroup({
+              const didSend = await processMessageGroup({
                 client,
                 ownerId,
                 channelDoc: freshCh,
@@ -512,7 +521,20 @@ async function runOwnerBackgroundWorker(ownerId, getClientFn) {
                 needHeader
               });
               needHeader = false;
-              await new Promise((r) => setTimeout(r, 1200));
+
+              if (didSend) {
+                sentCounterSinceBreak += 1;
+                // हर 25 पोस्ट के बाद 15 सेकंड का मिनी-ब्रेक ताकि लंबा FloodWait न आए
+                if (sentCounterSinceBreak >= 25) {
+                  sentCounterSinceBreak = 0;
+                  await new Promise((r) => setTimeout(r, 15000));
+                } else {
+                  // हर पोस्ट के बीच 3.8 सेकंड का सुरक्षित गैप
+                  await new Promise((r) => setTimeout(r, 3800));
+                }
+              } else {
+                await new Promise((r) => setTimeout(r, 500));
+              }
             }
 
             const maxId = Math.max(...batch.map((m) => m.id));
@@ -589,6 +611,7 @@ async function runOwnerBackgroundWorker(ownerId, getClientFn) {
             }
 
             await ReservedTask.findByIdAndDelete(nextTask._id);
+            await new Promise((r) => setTimeout(r, 3000));
           } catch (err) {
             await FailedPost.create({
               ownerId,
@@ -636,4 +659,3 @@ module.exports = {
   downloadAndUploadRestricted,
   saveToVaultAndCatalog
 };
-            
