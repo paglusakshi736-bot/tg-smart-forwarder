@@ -43,6 +43,7 @@ const channelSchema = new mongoose.Schema({
   futureFilter: { type: String, default: 'all' },
   restrictedMode: { type: String, default: 'small_only' },
   maxSizeMB: { type: Number, default: 500 },
+  useGrouping: { type: Boolean, default: true },
   isPaused: { type: Boolean, default: false },
   oldPass1Done: { type: Boolean, default: false },
   lastProcessedOldMsgId: { type: Number, default: 0 },
@@ -120,4 +121,3 @@ module.exports = {
   Dedup,
   Catalog
 };
-  
