@@ -452,7 +452,7 @@ bot.action(/^wiz_res_(.+)$/, async (ctx) => {
   );
 });
 
-// 4. /manage डैशबोर्ड
+// 4. /manage डैशबोर्ड (Updated with Completed / Pending / Failed stats)
 bot.command('manage', async (ctx) => {
   const uid = String(ctx.from.id);
   const channels = await Channel.find({ ownerId: uid });
@@ -460,14 +460,15 @@ bot.command('manage', async (ctx) => {
     return ctx.reply('📭 अभी कोई चैनल नहीं जुड़ा है। नया चैनल जोड़ने के लिए /add दबाएं।');
   }
 
-  const buttons = channels.map((ch) => [
-    Markup.button.callback(
-      `${ch.isPaused ? '⏸' : '▶️'} ${ch.sourceTitle} (#${ch.shortCode})`,
-      `mng_open_${ch._id}`
-    )
-  ]);
+  const buttons = [];
+  for (const ch of channels) {
+    const failedCount = await FailedPost.countDocuments({ ownerId: uid, channelDbId: ch._id });
+    const pendingCount = await ReservedTask.countDocuments({ ownerId: uid, channelDbId: ch._id, status: 'pending' });
+    const label = `${ch.isPaused ? '⏸' : '▶️'} ${ch.sourceTitle} | ✅${ch.totalForwarded} ⏳${pendingCount} ⚠️${failedCount}`;
+    buttons.push([Markup.button.callback(label, `mng_open_${ch._id}`)]);
+  }
 
-  await ctx.reply('⚙️ अपने जुड़े हुए चैनलों को मैनेज करें (किसी एक पर क्लिक करें):', Markup.inlineKeyboard(buttons));
+  await ctx.reply('⚙️ अपने जुड़े हुए चैनलों को मैनेज करें (✅=पूरी, ⏳=बाकी, ⚠️=फेल):', Markup.inlineKeyboard(buttons));
 });
 
 bot.action(/^mng_open_(.+)$/, async (ctx) => {
@@ -534,7 +535,7 @@ bot.action(/^mng_del_(.+)$/, async (ctx) => {
   await ctx.editMessageText('🗑 चैनल को लिस्ट से हटा दिया गया है।');
 });
 
-// 5. /status लाइव प्रोग्रेस और Skip बटन
+// 5. /status लाइव प्रोग्रेस, Skip बटन और Direct Link
 bot.command('status', async (ctx) => {
   try {
     const uid = String(ctx.from.id);
@@ -557,9 +558,14 @@ bot.command('status', async (ctx) => {
       msg += `\n📥 डाउनलोड प्रोग्रेस: ${st.progressPercent}% पूरा`;
     }
 
-    const buttons = st.isDownloading
-      ? Markup.inlineKeyboard([[Markup.button.callback('⏭ इस फ़ाइल को Skip करें', 'skip_current_dl')]])
-      : undefined;
+    const actionRows = [];
+    if (st.isDownloading) {
+      actionRows.push([Markup.button.callback('⏭ इस फ़ाइल को Skip करें', 'skip_current_dl')]);
+    }
+    if (st.directLink) {
+      actionRows.push([Markup.button.url('🔗 वर्तमान पोस्ट खोलें', st.directLink)]);
+    }
+    const buttons = actionRows.length > 0 ? Markup.inlineKeyboard(actionRows) : undefined;
 
     await ctx.reply(msg, buttons);
   } catch (err) {
