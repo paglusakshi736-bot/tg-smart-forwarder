@@ -21,6 +21,7 @@ const {
 const {
   getOwnerLiveStatus,
   requestSkipCurrentFile,
+  requestUngroupCurrent,
   processMessageGroup,
   runOwnerBackgroundWorker,
   downloadAndUploadRestricted,
@@ -438,7 +439,8 @@ bot.action(/^wiz_res_(.+)$/, async (ctx) => {
     oldFilter: state.oldFilter || 'all',
     futureFilter: state.futureFilter || 'all',
     restrictedMode: state.restrictedMode,
-    maxSizeMB: state.restrictedMode === 'full_download' ? 2000 : 500
+    maxSizeMB: state.restrictedMode === 'full_download' ? 2000 : 500,
+    useGrouping: true
   });
 
   wizardState.delete(uid);
@@ -452,7 +454,7 @@ bot.action(/^wiz_res_(.+)$/, async (ctx) => {
   );
 });
 
-// 4. /manage डैशबोर्ड (Updated with Completed / Pending / Failed stats)
+// 4. /manage डैशबोर्ड (Updated with Completed / Pending / Failed stats + Permanent Grouping toggle)
 bot.command('manage', async (ctx) => {
   const uid = String(ctx.from.id);
   const channels = await Channel.find({ ownerId: uid });
@@ -475,12 +477,14 @@ bot.action(/^mng_open_(.+)$/, async (ctx) => {
   const ch = await Channel.findById(ctx.match[1]);
   if (!ch) return ctx.answerCbQuery('चैनल नहीं मिला।');
 
+  const groupingStatus = ch.useGrouping === false ? 'OFF (1-by-1)' : 'ON (Album)';
   const info =
     `🛠 चैनल सेटिंग्स: ${ch.sourceTitle}\n` +
     `• Short Code: #${ch.shortCode} | Sequence: ${ch.useSequence ? `ON (${ch.currentSequence})` : 'OFF'}\n` +
     `• Target ID: ${ch.targetId}\n` +
     `• Old / Future Filter: ${ch.oldFilter || 'all'} / ${ch.futureFilter || 'all'}\n` +
     `• Restricted Mode: ${ch.restrictedMode} | Size Limit: ${ch.maxSizeMB} MB\n` +
+    `• Grouping (Album Mode): ${groupingStatus}\n` +
     `• कुल फ़ॉरवर्ड: ${ch.totalForwarded} पोस्ट`;
 
   await ctx.editMessageText(
@@ -488,7 +492,7 @@ bot.action(/^mng_open_(.+)$/, async (ctx) => {
     Markup.inlineKeyboard([
       [
         Markup.button.callback(ch.isPaused ? '▶️ Resume करें' : '⏸ Pause करें', `mng_toggle_${ch._id}`),
-        Markup.button.callback('🔢 Seq Reset (0)', `mng_seqreset_${ch._id}`)
+        Markup.button.callback(`📦 Grouping: ${ch.useGrouping === false ? 'OFF' : 'ON'}`, `mng_grp_${ch._id}`)
       ],
       [
         Markup.button.callback('📏 Limit: 300MB', `mng_lim_${ch._id}_300`),
@@ -496,7 +500,10 @@ bot.action(/^mng_open_(.+)$/, async (ctx) => {
         Markup.button.callback('📏 Limit: 2GB', `mng_lim_${ch._id}_2048`)
       ],
       [
-        Markup.button.callback('✏️ Custom MB लिखें', `mng_customlim_${ch._id}`),
+        Markup.button.callback('🔢 Seq Reset (0)', `mng_seqreset_${ch._id}`),
+        Markup.button.callback('✏️ Custom MB लिखें', `mng_customlim_${ch._id}`)
+      ],
+      [
         Markup.button.callback('🗑 चैनल हटाएं', `mng_del_${ch._id}`)
       ]
     ])
@@ -510,6 +517,19 @@ bot.action(/^mng_toggle_(.+)$/, async (ctx) => {
   await ch.save();
   await ctx.answerCbQuery(ch.isPaused ? 'चैनल पॉज़ कर दिया गया' : 'चैनल चालू कर दिया गया');
   return ctx.editMessageText(`✅ ${ch.sourceTitle} अब ${ch.isPaused ? '⏸ Paused' : '▶️ Active'} है। /manage से वापस देखें।`);
+});
+
+bot.action(/^mng_grp_(.+)$/, async (ctx) => {
+  const ch = await Channel.findById(ctx.match[1]);
+  if (!ch) return;
+  ch.useGrouping = ch.useGrouping === false ? true : false;
+  await ch.save();
+  await ctx.answerCbQuery(
+    ch.useGrouping ? '📦 Grouping ON (Album में जाएगी)' : '🔀 Grouping OFF (हमेशा 1-by-1 जाएगी)'
+  );
+  return ctx.editMessageText(
+    `✅ ${ch.sourceTitle} के लिए Grouping अब **${ch.useGrouping ? 'ON (Album)' : 'OFF (1-by-1)'}** हो गई है। /manage से वापस देखें।`
+  );
 });
 
 bot.action(/^mng_seqreset_(.+)$/, async (ctx) => {
@@ -535,7 +555,7 @@ bot.action(/^mng_del_(.+)$/, async (ctx) => {
   await ctx.editMessageText('🗑 चैनल को लिस्ट से हटा दिया गया है।');
 });
 
-// 5. /status लाइव प्रोग्रेस, Skip बटन और Direct Link
+// 5. /status लाइव प्रोग्रेस, ग्रुप ट्रैकर, Skip, Ungroup और Direct Link
 bot.command('status', async (ctx) => {
   try {
     const uid = String(ctx.from.id);
@@ -555,12 +575,25 @@ bot.command('status', async (ctx) => {
       msg += `\n⏳ Telegram Cooldown: ${st.cooldownSeconds} सेकंड बाकी...`;
     }
     if (st.isDownloading) {
-      msg += `\n📥 डाउनलोड प्रोग्रेस: ${st.progressPercent}% पूरा`;
+      if (st.groupTotal > 1) {
+        const pendingInGroup = Math.max(0, st.groupTotal - st.groupDone);
+        const modeText = st.isUngrouped ? '1-by-1 (Ungrouped)' : 'Grouped Album';
+        msg += `\n📦 ग्रुप प्रोग्रेस (${modeText}):\n` +
+               `  ├ कुल मीडिया: ${st.groupTotal}\n` +
+               `  ├ डाउनलोड हो गईं: ${st.groupDone}\n` +
+               `  ├ बाकी (Pending): ${pendingInGroup}\n` +
+               `  └ अभी चल रही है: #${st.groupCurrent} (${st.progressPercent}%)`;
+      } else {
+        msg += `\n📥 डाउनलोड प्रोग्रेस: ${st.progressPercent}% पूरा`;
+      }
     }
 
     const actionRows = [];
     if (st.isDownloading) {
       actionRows.push([Markup.button.callback('⏭ इस फ़ाइल को Skip करें', 'skip_current_dl')]);
+      if (st.groupTotal > 1 && !st.isUngrouped) {
+        actionRows.push([Markup.button.callback('🔀 Group हटाएं (1-by-1 करें)', 'ungroup_current_dl')]);
+      }
     }
     if (st.directLink) {
       actionRows.push([Markup.button.url('🔗 वर्तमान पोस्ट खोलें', st.directLink)]);
@@ -577,6 +610,16 @@ bot.action('skip_current_dl', async (ctx) => {
   const uid = String(ctx.from.id);
   const ok = requestSkipCurrentFile(uid);
   await ctx.answerCbQuery(ok ? '⏭ वर्तमान फ़ाइल को Skip करने का आदेश दे दिया गया है!' : 'अभी कोई फ़ाइल डाउनलोड नहीं हो रही।');
+});
+
+bot.action('ungroup_current_dl', async (ctx) => {
+  const uid = String(ctx.from.id);
+  const ok = requestUngroupCurrent(uid);
+  await ctx.answerCbQuery(
+    ok
+      ? '🔀 इस पोस्ट की Grouping हटा दी गई है! अब यह 1-by-1 डाउनलोड और अपलोड होगी।'
+      : 'अभी कोई Group डाउनलोड नहीं हो रहा।'
+  );
 });
 
 // 6. /failed पोस्ट ट्रैकर
