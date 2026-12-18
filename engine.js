@@ -32,7 +32,8 @@ function getOwnerLiveStatus(ownerId) {
       passInfo: '-',
       isDownloading: false,
       progressPercent: 0,
-      cooldownSeconds: 0
+      cooldownSeconds: 0,
+      directLink: ''
     });
   }
   return ownerLiveStatus.get(ownerId);
@@ -50,7 +51,16 @@ function requestSkipCurrentFile(ownerId) {
   return true;
 }
 
-// डायरेक्ट Telegram लिंक बनाना (Failed Post के लिए)
+// हार्ड टाइमआउट हेल्पर (ताकि कोई फ़ाइल 100% पर हमेशा के लिए न अटके)
+function withTimeout(promise, ms, errorMsg) {
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(errorMsg)), ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
+}
+
+// डायरेक्ट Telegram लिंक बनाना
 function buildDirectPostLink(sourceId, sourceUsername, msgId) {
   if (sourceUsername) {
     return `https://t.me/${sourceUsername}/${msgId}`;
@@ -73,7 +83,6 @@ async function saveToVaultAndCatalog({
 }) {
   if (!sentMsgIds || sentMsgIds.length === 0) return;
 
-  // Layer 1: Private Backup Vault में सीधे forwardMessages से कॉपी भेजें (बिना दोबारा अपलोड किए)
   if (settings?.backupVaultId) {
     try {
       await safeTelegramCall(() =>
@@ -88,7 +97,6 @@ async function saveToVaultAndCatalog({
     }
   }
 
-  // Layer 2: Ultra-Light Mini-App Catalog (~150 Bytes/post)
   const cleanLine = (rawCaption || '')
     .split('\n')
     .map((l) => l.trim())
@@ -107,36 +115,51 @@ async function saveToVaultAndCatalog({
   });
 }
 
-// 2. Stream-to-Disk Restricted Download & Upload
+// 2. Stream-to-Disk Restricted Download (One-by-One) & Grouped Upload with Timeout + Skip
 async function downloadAndUploadRestricted(client, channelDoc, messages, finalCaption, ownerId) {
   skipFlags.set(ownerId, false);
   const downloadedFiles = [];
 
   try {
+    const firstMsgId = messages.find((m) => m?.id)?.id;
+    const directLink = firstMsgId
+      ? buildDirectPostLink(channelDoc.sourceId, channelDoc.sourceUsername, firstMsgId)
+      : '';
+
+    updateStatus(ownerId, {
+      isDownloading: true,
+      progressPercent: 0,
+      directLink
+    });
+
+    // एक-एक करके (One-by-One) डाउनलोड
     for (let i = 0; i < messages.length; i++) {
+      if (skipFlags.get(ownerId)) {
+        throw new Error('USER_SKIPPED_FILE');
+      }
+
       const m = messages[i];
       if (!m || !m.media) continue;
 
       const ext = m.photo ? '.jpg' : '.mp4';
       const filePath = path.join(TEMP_DIR, `${ownerId}_${Date.now()}_${i}${ext}`);
 
-      updateStatus(ownerId, {
-        isDownloading: true,
-        progressPercent: 0
-      });
-
-      await client.downloadMedia(m, {
-        outputFile: filePath,
-        progressCallback: (downloaded, total) => {
-          if (skipFlags.get(ownerId)) {
-            throw new Error('USER_SKIPPED_FILE');
+      await withTimeout(
+        client.downloadMedia(m, {
+          outputFile: filePath,
+          progressCallback: (downloaded, total) => {
+            if (skipFlags.get(ownerId)) {
+              throw new Error('USER_SKIPPED_FILE');
+            }
+            if (total && Number(total) > 0) {
+              const pct = Math.min(99, Math.round((Number(downloaded) / Number(total)) * 100));
+              updateStatus(ownerId, { progressPercent: pct });
+            }
           }
-          if (total && Number(total) > 0) {
-            const pct = Math.min(99, Math.round((Number(downloaded) / Number(total)) * 100));
-            updateStatus(ownerId, { progressPercent: pct });
-          }
-        }
-      });
+        }),
+        4 * 60 * 1000, // 4 मिनट डाउनलोड टाइमआउट
+        'DOWNLOAD_TIMEOUT'
+      );
 
       downloadedFiles.push(filePath);
     }
@@ -145,23 +168,34 @@ async function downloadAndUploadRestricted(client, channelDoc, messages, finalCa
       throw new Error('कोई डाउनलोड करने योग्य मीडिया नहीं मिला');
     }
 
+    if (skipFlags.get(ownerId)) {
+      throw new Error('USER_SKIPPED_FILE');
+    }
+
+    // 100% डाउनलोड पूरा, अब अपलोड शुरू
     updateStatus(ownerId, { progressPercent: 100 });
 
-    const sent = await safeTelegramCall(
-      () =>
-        client.sendFile(channelDoc.targetId, {
-          file: downloadedFiles.length === 1 ? downloadedFiles[0] : downloadedFiles,
-          caption: finalCaption,
-          supportsStreaming: true
-        }),
-      (sec) => updateStatus(ownerId, { cooldownSeconds: sec })
+    const sent = await withTimeout(
+      safeTelegramCall(
+        () =>
+          client.sendFile(channelDoc.targetId, {
+            file: downloadedFiles.length === 1 ? downloadedFiles[0] : downloadedFiles,
+            caption: finalCaption,
+            supportsStreaming: true
+          }),
+        (sec) => updateStatus(ownerId, { cooldownSeconds: sec })
+      ),
+      3 * 60 * 1000, // 3 मिनट अपलोड टाइमआउट (100% पर अटकने से रोकने के लिए)
+      'UPLOAD_TIMEOUT_AT_100'
     );
+
     updateStatus(ownerId, { cooldownSeconds: 0 });
 
     const sentArr = Array.isArray(sent) ? sent : [sent];
     return sentArr.map((x) => x.id).filter(Boolean);
   } finally {
-    updateStatus(ownerId, { isDownloading: false, progressPercent: 0 });
+    updateStatus(ownerId, { isDownloading: false, progressPercent: 0, directLink: '' });
+    skipFlags.set(ownerId, false);
     for (const fp of downloadedFiles) {
       await fs.remove(fp).catch(() => {});
     }
@@ -184,7 +218,6 @@ async function processMessageGroup({
   const settings = await Setting.findOne({ ownerId });
   if (settings?.isGlobalPaused || channelDoc.isPaused) return false;
 
-  // डुप्लीकेट चेक
   const firstMediaMsg = messages.find((m) => m.media) || messages[0];
   const fileKey = extractFileKey(firstMediaMsg);
   if (fileKey) {
@@ -200,7 +233,6 @@ async function processMessageGroup({
   const mediaInfo = getMediaInfo(firstMediaMsg);
   const totalSizeMB = messages.reduce((sum, m) => sum + getMediaInfo(m).sizeMB, 0);
 
-  // यदि इस चैनल के लिए Header भेजना ज़रूरी है
   if (needHeader && channelDoc.headerName) {
     const headerMsg = await safeTelegramCall(
       () =>
@@ -217,7 +249,6 @@ async function processMessageGroup({
     }
   }
 
-  // सीक्वेंस नंबर आवंटित करें
   let seqNumber = null;
   if (channelDoc.useSequence) {
     channelDoc.currentSequence += 1;
@@ -259,7 +290,6 @@ async function processMessageGroup({
       return false;
     }
 
-    // Pass 1 में नंबर रिजर्व करके Pass 2 कतार में डालें
     if (isOldPass1) {
       await ReservedTask.create({
         ownerId,
@@ -276,7 +306,6 @@ async function processMessageGroup({
       return false;
     }
 
-    // Live Post में सीधे Restricted डाउनलोड करें
     try {
       const finalCaption = buildFinalCaption({
         useSequence: channelDoc.useSequence,
@@ -386,7 +415,6 @@ async function processMessageGroup({
       return true;
     }
   } catch (err) {
-    // यदि किसी वजह से डायरेक्ट फ़ॉरवर्ड फेल हो (जैसे चैनल अचानक Restricted हो जाए)
     if (isOldPass1 && channelDoc.restrictedMode !== 'auto_skip') {
       await ReservedTask.create({
         ownerId,
@@ -447,7 +475,7 @@ function groupMessagesByAlbum(rawMessages) {
   return groups;
 }
 
-// 5. बैकग्राउंड Two-Pass Queue Worker (Anti-Flood Safe Speed के साथ)
+// 5. बैकग्राउंड Two-Pass Queue Worker
 async function runOwnerBackgroundWorker(ownerId, getClientFn) {
   if (activeWorkers.has(ownerId)) return;
   activeWorkers.add(ownerId);
@@ -464,13 +492,13 @@ async function runOwnerBackgroundWorker(ownerId, getClientFn) {
           updateStatus(ownerId, {
             activeTask: settings?.isGlobalPaused ? '⏸ Paused (/startall दबाएं)' : 'Idle',
             channelTitle: '-',
-            passInfo: '-'
+            passInfo: '-',
+            directLink: ''
           });
           await new Promise((r) => setTimeout(r, 4000));
           continue;
         }
 
-        // --- चरण 1: पहले उन चैनलों का Pass 1 (Old Fast Forward) पूरा करें जो बाकी हैं ---
         const pendingPass1Channel = await Channel.findOne({
           ownerId,
           isPaused: false,
@@ -482,7 +510,8 @@ async function runOwnerBackgroundWorker(ownerId, getClientFn) {
           updateStatus(ownerId, {
             activeTask: '🚀 Pass 1: Fast Transfer (Old Posts)',
             channelTitle: pendingPass1Channel.sourceTitle,
-            passInfo: `Tag: #${pendingPass1Channel.shortCode}`
+            passInfo: `Tag: #${pendingPass1Channel.shortCode}`,
+            directLink: ''
           });
 
           let needHeader = pendingPass1Channel.lastProcessedOldMsgId === 0;
@@ -524,12 +553,10 @@ async function runOwnerBackgroundWorker(ownerId, getClientFn) {
 
               if (didSend) {
                 sentCounterSinceBreak += 1;
-                // हर 25 पोस्ट के बाद 15 सेकंड का मिनी-ब्रेक ताकि लंबा FloodWait न आए
                 if (sentCounterSinceBreak >= 25) {
                   sentCounterSinceBreak = 0;
                   await new Promise((r) => setTimeout(r, 15000));
                 } else {
-                  // हर पोस्ट के बीच 3.8 सेकंड का सुरक्षित गैप
                   await new Promise((r) => setTimeout(r, 3800));
                 }
               } else {
@@ -544,7 +571,6 @@ async function runOwnerBackgroundWorker(ownerId, getClientFn) {
           continue;
         }
 
-        // --- चरण 2: Pass 2 (Reserved Restricted Downloads) एक-एक करके पूरा करें ---
         const nextTask = await ReservedTask.findOne({
           ownerId,
           status: 'pending'
@@ -557,10 +583,17 @@ async function runOwnerBackgroundWorker(ownerId, getClientFn) {
             continue;
           }
 
+          const taskDirectLink = buildDirectPostLink(
+            nextTask.sourceId,
+            chDoc.sourceUsername,
+            nextTask.sourceMsgIds[0]
+          );
+
           updateStatus(ownerId, {
             activeTask: '📥 Pass 2: Restricted Download',
             channelTitle: chDoc.sourceTitle,
-            passInfo: `Reserved #${nextTask.shortCode}-${nextTask.reservedSeqNumber}`
+            passInfo: `Reserved #${nextTask.shortCode}-${nextTask.reservedSeqNumber}`,
+            directLink: taskDirectLink
           });
 
           try {
@@ -619,11 +652,7 @@ async function runOwnerBackgroundWorker(ownerId, getClientFn) {
               sourceId: nextTask.sourceId,
               sourceTitle: chDoc.sourceTitle,
               sourceMsgIds: nextTask.sourceMsgIds,
-              directLink: buildDirectPostLink(
-                nextTask.sourceId,
-                chDoc.sourceUsername,
-                nextTask.sourceMsgIds[0]
-              ),
+              directLink: taskDirectLink,
               targetId: nextTask.targetId,
               reservedSeqNumber: nextTask.reservedSeqNumber,
               shortCode: nextTask.shortCode,
@@ -636,11 +665,11 @@ async function runOwnerBackgroundWorker(ownerId, getClientFn) {
           continue;
         }
 
-        // जब कोई काम बाकी न हो
         updateStatus(ownerId, {
           activeTask: '🟢 Live Monitoring (नई पोस्ट का इंतज़ार)',
           channelTitle: 'सभी सक्रिय चैनल',
-          passInfo: 'सब अप-टू-डेट है'
+          passInfo: 'सब अप-टू-डेट है',
+          directLink: ''
         });
         await new Promise((r) => setTimeout(r, 4000));
       } catch (loopErr) {
