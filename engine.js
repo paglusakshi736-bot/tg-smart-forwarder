@@ -19,9 +19,10 @@ const {
 const TEMP_DIR = path.join(__dirname, 'temp_downloads');
 fs.ensureDirSync(TEMP_DIR);
 
-// हर Owner का लाइव स्टेटस व Skip फ्लैग
+// हर Owner का लाइव स्टेटस, Skip फ्लैग व Ungroup फ्लैग
 const ownerLiveStatus = new Map();
 const skipFlags = new Map();
+const ungroupFlags = new Map();
 const activeWorkers = new Set();
 
 function getOwnerLiveStatus(ownerId) {
@@ -33,7 +34,11 @@ function getOwnerLiveStatus(ownerId) {
       isDownloading: false,
       progressPercent: 0,
       cooldownSeconds: 0,
-      directLink: ''
+      directLink: '',
+      groupTotal: 0,
+      groupDone: 0,
+      groupCurrent: 0,
+      isUngrouped: false
     });
   }
   return ownerLiveStatus.get(ownerId);
@@ -51,7 +56,15 @@ function requestSkipCurrentFile(ownerId) {
   return true;
 }
 
-// हार्ड टाइमआउट हेल्पर (ताकि कोई फ़ाइल 100% पर हमेशा के लिए न अटके)
+function requestUngroupCurrent(ownerId) {
+  const st = getOwnerLiveStatus(ownerId);
+  if (!st.isDownloading || st.groupTotal <= 1) return false;
+  ungroupFlags.set(ownerId, true);
+  updateStatus(ownerId, { isUngrouped: true });
+  return true;
+}
+
+// हार्ड टाइमआउट हेल्पर
 function withTimeout(promise, ms, errorMsg) {
   let timer;
   const timeoutPromise = new Promise((_, reject) => {
@@ -115,87 +128,143 @@ async function saveToVaultAndCatalog({
   });
 }
 
-// 2. Stream-to-Disk Restricted Download (One-by-One) & Grouped Upload with Timeout + Skip
+// 2. Stream-to-Disk Restricted Download (Group tracking + Live/Permanent Ungroup 1-by-1 + Timeout + Skip)
 async function downloadAndUploadRestricted(client, channelDoc, messages, finalCaption, ownerId) {
+  const channelAllowsGrouping = channelDoc?.useGrouping !== false;
   skipFlags.set(ownerId, false);
+  ungroupFlags.set(ownerId, !channelAllowsGrouping);
+
+  const mediaMessages = messages.filter((m) => m && m.media);
   const downloadedFiles = [];
+  const sentIdsAll = [];
 
   try {
-    const firstMsgId = messages.find((m) => m?.id)?.id;
+    if (mediaMessages.length === 0) {
+      throw new Error('कोई डाउनलोड करने योग्य मीडिया नहीं मिला');
+    }
+
+    const firstMsgId = mediaMessages[0]?.id;
     const directLink = firstMsgId
       ? buildDirectPostLink(channelDoc.sourceId, channelDoc.sourceUsername, firstMsgId)
       : '';
 
+    const total = mediaMessages.length;
+    let doneCount = 0;
+
     updateStatus(ownerId, {
       isDownloading: true,
       progressPercent: 0,
-      directLink
+      directLink,
+      groupTotal: total,
+      groupDone: 0,
+      groupCurrent: 1,
+      isUngrouped: !channelAllowsGrouping
     });
 
-    // एक-एक करके (One-by-One) डाउनलोड
-    for (let i = 0; i < messages.length; i++) {
+    for (let i = 0; i < mediaMessages.length; i++) {
       if (skipFlags.get(ownerId)) {
         throw new Error('USER_SKIPPED_FILE');
       }
 
-      const m = messages[i];
-      if (!m || !m.media) continue;
-
+      const m = mediaMessages[i];
       const ext = m.photo ? '.jpg' : '.mp4';
       const filePath = path.join(TEMP_DIR, `${ownerId}_${Date.now()}_${i}${ext}`);
+
+      updateStatus(ownerId, {
+        groupCurrent: i + 1,
+        groupDone: doneCount,
+        progressPercent: 0
+      });
 
       await withTimeout(
         client.downloadMedia(m, {
           outputFile: filePath,
-          progressCallback: (downloaded, total) => {
+          progressCallback: (downloaded, fileTotal) => {
             if (skipFlags.get(ownerId)) {
               throw new Error('USER_SKIPPED_FILE');
             }
-            if (total && Number(total) > 0) {
-              const pct = Math.min(99, Math.round((Number(downloaded) / Number(total)) * 100));
+            if (fileTotal && Number(fileTotal) > 0) {
+              const pct = Math.min(99, Math.round((Number(downloaded) / Number(fileTotal)) * 100));
               updateStatus(ownerId, { progressPercent: pct });
             }
           }
         }),
-        4 * 60 * 1000, // 4 मिनट डाउनलोड टाइमआउट
+        4 * 60 * 1000,
         'DOWNLOAD_TIMEOUT'
       );
 
+      doneCount += 1;
       downloadedFiles.push(filePath);
-    }
+      updateStatus(ownerId, { groupDone: doneCount, progressPercent: 100 });
 
-    if (downloadedFiles.length === 0) {
-      throw new Error('कोई डाउनलोड करने योग्य मीडिया नहीं मिला');
+      // यदि इस चैनल में Grouping बंद है या यूज़र ने "Group हटाएं" दबा दिया है
+      if (ungroupFlags.get(ownerId)) {
+        while (downloadedFiles.length > 0) {
+          const singleFile = downloadedFiles.shift();
+          try {
+            const sentSingle = await withTimeout(
+              safeTelegramCall(
+                () =>
+                  client.sendFile(channelDoc.targetId, {
+                    file: singleFile,
+                    caption: sentIdsAll.length === 0 ? finalCaption : '',
+                    supportsStreaming: true
+                  }),
+                (sec) => updateStatus(ownerId, { cooldownSeconds: sec })
+              ),
+              3 * 60 * 1000,
+              'UPLOAD_TIMEOUT_AT_100'
+            );
+            updateStatus(ownerId, { cooldownSeconds: 0 });
+            const arr = Array.isArray(sentSingle) ? sentSingle : [sentSingle];
+            sentIdsAll.push(...arr.map((x) => x.id).filter(Boolean));
+          } finally {
+            await fs.remove(singleFile).catch(() => {});
+          }
+        }
+      }
     }
 
     if (skipFlags.get(ownerId)) {
       throw new Error('USER_SKIPPED_FILE');
     }
 
-    // 100% डाउनलोड पूरा, अब अपलोड शुरू
-    updateStatus(ownerId, { progressPercent: 100 });
+    // यदि Grouping चालू है, तो बाकी फ़ाइलों को एक साथ ग्रुप में अपलोड करें
+    if (downloadedFiles.length > 0) {
+      updateStatus(ownerId, { progressPercent: 100 });
 
-    const sent = await withTimeout(
-      safeTelegramCall(
-        () =>
-          client.sendFile(channelDoc.targetId, {
-            file: downloadedFiles.length === 1 ? downloadedFiles[0] : downloadedFiles,
-            caption: finalCaption,
-            supportsStreaming: true
-          }),
-        (sec) => updateStatus(ownerId, { cooldownSeconds: sec })
-      ),
-      3 * 60 * 1000, // 3 मिनट अपलोड टाइमआउट (100% पर अटकने से रोकने के लिए)
-      'UPLOAD_TIMEOUT_AT_100'
-    );
+      const sent = await withTimeout(
+        safeTelegramCall(
+          () =>
+            client.sendFile(channelDoc.targetId, {
+              file: downloadedFiles.length === 1 ? downloadedFiles[0] : downloadedFiles,
+              caption: sentIdsAll.length === 0 ? finalCaption : '',
+              supportsStreaming: true
+            }),
+          (sec) => updateStatus(ownerId, { cooldownSeconds: sec })
+        ),
+        3 * 60 * 1000,
+        'UPLOAD_TIMEOUT_AT_100'
+      );
 
-    updateStatus(ownerId, { cooldownSeconds: 0 });
+      updateStatus(ownerId, { cooldownSeconds: 0 });
+      const sentArr = Array.isArray(sent) ? sent : [sent];
+      sentIdsAll.push(...sentArr.map((x) => x.id).filter(Boolean));
+    }
 
-    const sentArr = Array.isArray(sent) ? sent : [sent];
-    return sentArr.map((x) => x.id).filter(Boolean);
+    return sentIdsAll;
   } finally {
-    updateStatus(ownerId, { isDownloading: false, progressPercent: 0, directLink: '' });
+    updateStatus(ownerId, {
+      isDownloading: false,
+      progressPercent: 0,
+      directLink: '',
+      groupTotal: 0,
+      groupDone: 0,
+      groupCurrent: 0,
+      isUngrouped: false
+    });
     skipFlags.set(ownerId, false);
+    ungroupFlags.set(ownerId, false);
     for (const fp of downloadedFiles) {
       await fs.remove(fp).catch(() => {});
     }
@@ -258,7 +327,6 @@ async function processMessageGroup({
 
   const isRestricted = Boolean(firstMediaMsg.noforwards || firstMediaMsg.chat?.noforwards);
 
-  // --- केस A: Restricted Content (Forwarding Off) ---
   if (isRestricted) {
     if (channelDoc.restrictedMode === 'auto_skip') {
       if (channelDoc.useSequence && seqNumber) {
@@ -368,7 +436,6 @@ async function processMessageGroup({
     return false;
   }
 
-  // --- केस B: Normal Fast Forward (Forwarding ON) ---
   try {
     const finalCaption = buildFinalCaption({
       useSequence: channelDoc.useSequence,
@@ -380,18 +447,34 @@ async function processMessageGroup({
     });
 
     const mediaList = messages.filter((m) => m.media).map((m) => m.media);
-    const sent = await safeTelegramCall(
-      () =>
-        client.sendFile(channelDoc.targetId, {
-          file: mediaList.length === 1 ? mediaList[0] : mediaList,
-          caption: finalCaption
-        }),
-      (sec) => updateStatus(ownerId, { cooldownSeconds: sec })
-    );
-    updateStatus(ownerId, { cooldownSeconds: 0 });
+    let sentIds = [];
 
-    const sentArr = Array.isArray(sent) ? sent : [sent];
-    const sentIds = sentArr.map((x) => x.id).filter(Boolean);
+    if (channelDoc.useGrouping === false && mediaList.length > 1) {
+      for (let i = 0; i < mediaList.length; i++) {
+        const sentOne = await safeTelegramCall(
+          () =>
+            client.sendFile(channelDoc.targetId, {
+              file: mediaList[i],
+              caption: i === 0 ? finalCaption : ''
+            }),
+          (sec) => updateStatus(ownerId, { cooldownSeconds: sec })
+        );
+        updateStatus(ownerId, { cooldownSeconds: 0 });
+        if (sentOne?.id) sentIds.push(sentOne.id);
+      }
+    } else {
+      const sent = await safeTelegramCall(
+        () =>
+          client.sendFile(channelDoc.targetId, {
+            file: mediaList.length === 1 ? mediaList[0] : mediaList,
+            caption: finalCaption
+          }),
+        (sec) => updateStatus(ownerId, { cooldownSeconds: sec })
+      );
+      updateStatus(ownerId, { cooldownSeconds: 0 });
+      const sentArr = Array.isArray(sent) ? sent : [sent];
+      sentIds = sentArr.map((x) => x.id).filter(Boolean);
+    }
 
     if (sentIds.length > 0) {
       channelDoc.lastTargetMsgId = sentIds[sentIds.length - 1];
@@ -493,7 +576,10 @@ async function runOwnerBackgroundWorker(ownerId, getClientFn) {
             activeTask: settings?.isGlobalPaused ? '⏸ Paused (/startall दबाएं)' : 'Idle',
             channelTitle: '-',
             passInfo: '-',
-            directLink: ''
+            directLink: '',
+            groupTotal: 0,
+            groupDone: 0,
+            groupCurrent: 0
           });
           await new Promise((r) => setTimeout(r, 4000));
           continue;
@@ -511,7 +597,10 @@ async function runOwnerBackgroundWorker(ownerId, getClientFn) {
             activeTask: '🚀 Pass 1: Fast Transfer (Old Posts)',
             channelTitle: pendingPass1Channel.sourceTitle,
             passInfo: `Tag: #${pendingPass1Channel.shortCode}`,
-            directLink: ''
+            directLink: '',
+            groupTotal: 0,
+            groupDone: 0,
+            groupCurrent: 0
           });
 
           let needHeader = pendingPass1Channel.lastProcessedOldMsgId === 0;
@@ -669,7 +758,10 @@ async function runOwnerBackgroundWorker(ownerId, getClientFn) {
           activeTask: '🟢 Live Monitoring (नई पोस्ट का इंतज़ार)',
           channelTitle: 'सभी सक्रिय चैनल',
           passInfo: 'सब अप-टू-डेट है',
-          directLink: ''
+          directLink: '',
+          groupTotal: 0,
+          groupDone: 0,
+          groupCurrent: 0
         });
         await new Promise((r) => setTimeout(r, 4000));
       } catch (loopErr) {
@@ -683,6 +775,7 @@ async function runOwnerBackgroundWorker(ownerId, getClientFn) {
 module.exports = {
   getOwnerLiveStatus,
   requestSkipCurrentFile,
+  requestUngroupCurrent,
   processMessageGroup,
   runOwnerBackgroundWorker,
   downloadAndUploadRestricted,
