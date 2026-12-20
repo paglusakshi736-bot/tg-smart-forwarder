@@ -798,14 +798,36 @@ bot.command('export_backup', async (ctx) => {
   const uid = String(ctx.from.id);
   if (uid !== OWNER_ID) return ctx.reply('⛔ केवल Owner के लिए।');
 
-  const channels = await Channel.find({ ownerId: uid }).lean();
-  const catalog = await Catalog.find({ ownerId: uid }).lean();
-  const backupData = { exportedAt: new Date(), channels, catalog };
+  const args = ctx.message.text.trim().split(/\s+/);
+  const targetUserId = args[1] || uid; // Agar ID di hai to uski, warna Owner ki
 
-  const filePath = path.join(__dirname, `backup_${Date.now()}.json`);
-  await fs.writeJson(filePath, backupData, { spaces: 2 });
-  await ctx.replyWithDocument({ source: filePath, filename: 'master_catalog_backup.json' });
-  await fs.remove(filePath);
+  try {
+    const channels = await Channel.find({ ownerId: targetUserId }).lean();
+    const catalog = await Catalog.find({ ownerId: targetUserId }).lean();
+    const settings = await Setting.findOne({ ownerId: targetUserId }).lean();
+
+    if (channels.length === 0 && catalog.length === 0 && !settings) {
+      return ctx.reply(`⚠️ यूज़र ${targetUserId} का कोई डेटा डेटाबेस में नहीं मिला।`);
+    }
+
+    const backupData = {
+      exportedAt: new Date(),
+      userId: targetUserId,
+      settings,
+      channels,
+      catalog
+    };
+
+    const filePath = path.join(__dirname, `backup_${targetUserId}_${Date.now()}.json`);
+    await fs.writeJson(filePath, backupData, { spaces: 2 });
+    await ctx.replyWithDocument({
+      source: filePath,
+      filename: `backup_${targetUserId}.json`
+    });
+    await fs.remove(filePath);
+  } catch (err) {
+    return ctx.reply(`❌ Backup Error: ${err.message}`);
+  }
 });
 
 bot.command('reindex', async (ctx) => {
