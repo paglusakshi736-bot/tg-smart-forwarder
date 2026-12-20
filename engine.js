@@ -19,7 +19,6 @@ const {
 const TEMP_DIR = path.join(__dirname, 'temp_downloads');
 fs.ensureDirSync(TEMP_DIR);
 
-// हर Owner का लाइव स्टेटस, Skip फ्लैग व Ungroup फ्लैग
 const ownerLiveStatus = new Map();
 const skipFlags = new Map();
 const ungroupFlags = new Map();
@@ -64,7 +63,6 @@ function requestUngroupCurrent(ownerId) {
   return true;
 }
 
-// हार्ड टाइमआउट हेल्पर
 function withTimeout(promise, ms, errorMsg) {
   let timer;
   const timeoutPromise = new Promise((_, reject) => {
@@ -73,7 +71,6 @@ function withTimeout(promise, ms, errorMsg) {
   return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
 }
 
-// डायरेक्ट Telegram लिंक बनाना
 function buildDirectPostLink(sourceId, sourceUsername, msgId) {
   if (sourceUsername) {
     return `https://t.me/${sourceUsername}/${msgId}`;
@@ -82,7 +79,6 @@ function buildDirectPostLink(sourceId, sourceUsername, msgId) {
   return `https://t.me/c/${cleanId}/${msgId}`;
 }
 
-// 1. Target में जाने के बाद 3-Layer Backup Vault + Mini-App Catalog सेव करना
 async function saveToVaultAndCatalog({
   client,
   ownerId,
@@ -128,7 +124,6 @@ async function saveToVaultAndCatalog({
   });
 }
 
-// 2. Stream-to-Disk Restricted Download (Group tracking + Live/Permanent Ungroup 1-by-1 + Timeout + Skip)
 async function downloadAndUploadRestricted(client, channelDoc, messages, finalCaption, ownerId) {
   const channelAllowsGrouping = channelDoc?.useGrouping !== false;
   skipFlags.set(ownerId, false);
@@ -197,7 +192,6 @@ async function downloadAndUploadRestricted(client, channelDoc, messages, finalCa
       downloadedFiles.push(filePath);
       updateStatus(ownerId, { groupDone: doneCount, progressPercent: 100 });
 
-      // यदि इस चैनल में Grouping बंद है या यूज़र ने "Group हटाएं" दबा दिया है
       if (ungroupFlags.get(ownerId)) {
         while (downloadedFiles.length > 0) {
           const singleFile = downloadedFiles.shift();
@@ -229,7 +223,6 @@ async function downloadAndUploadRestricted(client, channelDoc, messages, finalCa
       throw new Error('USER_SKIPPED_FILE');
     }
 
-    // यदि Grouping चालू है, तो बाकी फ़ाइलों को एक साथ ग्रुप में अपलोड करें
     if (downloadedFiles.length > 0) {
       updateStatus(ownerId, { progressPercent: 100 });
 
@@ -271,7 +264,6 @@ async function downloadAndUploadRestricted(client, channelDoc, messages, finalCa
   }
 }
 
-// 3. एक पोस्ट या एल्बम ग्रुप को प्रोसेस करना (Pass 1 & Live दोनों के लिए)
 async function processMessageGroup({
   client,
   ownerId,
@@ -315,6 +307,18 @@ async function processMessageGroup({
     if (headerMsg?.id) {
       channelDoc.lastTargetMsgId = headerMsg.id;
       await channelDoc.save();
+
+      try {
+        await safeTelegramCall(
+          () =>
+            client.pinMessage(channelDoc.targetId, headerMsg.id, {
+              notify: false
+            }),
+          (sec) => updateStatus(ownerId, { cooldownSeconds: sec })
+        );
+      } catch (pinErr) {
+        console.error('⚠️ Auto-Pin Error:', pinErr.message);
+      }
     }
   }
 
@@ -449,7 +453,17 @@ async function processMessageGroup({
     const mediaList = messages.filter((m) => m.media).map((m) => m.media);
     let sentIds = [];
 
-    if (channelDoc.useGrouping === false && mediaList.length > 1) {
+    if (mediaList.length === 0) {
+      const sentText = await safeTelegramCall(
+        () =>
+          client.sendMessage(channelDoc.targetId, {
+            message: finalCaption || rawCaption
+          }),
+        (sec) => updateStatus(ownerId, { cooldownSeconds: sec })
+      );
+      updateStatus(ownerId, { cooldownSeconds: 0 });
+      if (sentText?.id) sentIds.push(sentText.id);
+    } else if (channelDoc.useGrouping === false && mediaList.length > 1) {
       for (let i = 0; i < mediaList.length; i++) {
         const sentOne = await safeTelegramCall(
           () =>
@@ -535,14 +549,13 @@ async function processMessageGroup({
   return false;
 }
 
-// 4. मैसेज लिस्ट को एल्बम (groupedId) के हिसाब से एक साथ जोड़ना
 function groupMessagesByAlbum(rawMessages) {
   const ordered = [...rawMessages].sort((a, b) => a.id - b.id);
   const groups = [];
   const albumMap = new Map();
 
   for (const m of ordered) {
-    if (!m || !m.media) continue;
+    if (!m || (!m.media && !m.message)) continue;
     if (m.groupedId) {
       const gKey = m.groupedId.toString();
       if (!albumMap.has(gKey)) {
@@ -558,7 +571,6 @@ function groupMessagesByAlbum(rawMessages) {
   return groups;
 }
 
-// 5. बैकग्राउंड Two-Pass Queue Worker
 async function runOwnerBackgroundWorker(ownerId, getClientFn) {
   if (activeWorkers.has(ownerId)) return;
   activeWorkers.add(ownerId);
