@@ -87,7 +87,12 @@ async function startUserClient(ownerId, sessionString) {
   }
 
   const client = new TelegramClient(new StringSession(sessionString), API_ID, API_HASH, {
-    connectionRetries: 5
+    connectionRetries: 50,
+    retryDelay: 2000,
+    autoReconnect: true,
+    timeout: 30,
+    requestRetries: 5,
+    useWSS: false
   });
 
   await client.connect();
@@ -154,8 +159,6 @@ async function handleLiveForChannel(client, ownerId, chDoc, messages) {
   });
 }
 
-// ==================== BOT COMMANDS ====================
-
 bot.start(async (ctx) => {
   const uid = String(ctx.from.id);
   await Setting.findOneAndUpdate({ ownerId: uid }, { $setOnInsert: { ownerId: uid } }, { upsert: true });
@@ -167,6 +170,7 @@ bot.start(async (ctx) => {
     `📌 मुख्य कमांड्स:\n` +
     `• /login — अपने टेलीग्राम अकाउंट से इन-ऐप OTP लॉग-इन करें\n` +
     `• /add — नया Source और Target चैनल जोड़ें\n` +
+    `• /replace — कैप्शन में शब्द बदलने (Find & Replace) के नियम सेट करें\n` +
     `• /manage — जुड़े हुए चैनलों को देखें और एडिट करें\n` +
     `• /status — लाइव प्रोग्रेस और डाउनलोड % देखें\n` +
     `• /failed — रुकी हुई या बड़ी फ़ाइलों को देखें/री-ट्राई करें\n` +
@@ -209,6 +213,56 @@ bot.command('setbackup', async (ctx) => {
   if (uid !== OWNER_ID) return ctx.reply('⛔ यह सुविधा केवल Owner के लिए है।');
   wizardState.set(uid, { step: 'backup_vault' });
   await ctx.reply('🔐 अपने Private Backup Vault Channel की ID भेजें (जैसे -100987654321):');
+});
+
+bot.command('replace', async (ctx) => {
+  const uid = String(ctx.from.id);
+  const settings = await Setting.findOneAndUpdate(
+    { ownerId: uid },
+    { $setOnInsert: { ownerId: uid } },
+    { upsert: true, new: true }
+  );
+
+  const rules = settings.replaceRules || [];
+  let text = `✏️ *Caption Find & Replace (केवल आपके अकाउंट के लिए)*\n\n`;
+  if (rules.length === 0) {
+    text += 'अभी कोई भी Replace Rule सेट नहीं है।\n';
+  } else {
+    rules.forEach((r, idx) => {
+      text += `${idx + 1}. \`${r.target}\`  ➡️  \`${r.replacement || '(हटा दें)'}\`\n`;
+    });
+  }
+
+  const buttons = [
+    [Markup.button.callback('➕ नया Rule जोड़ें', 'rep_add')],
+    ...(rules.length > 0 ? [[Markup.button.callback('🗑 सभी Rules साफ करें', 'rep_clear')]] : [])
+  ];
+
+  await ctx.reply(text, {
+    parse_mode: 'Markdown',
+    ...Markup.inlineKeyboard(buttons)
+  });
+});
+
+bot.action('rep_add', async (ctx) => {
+  const uid = String(ctx.from.id);
+  wizardState.set(uid, { step: 'replace_rule' });
+  await ctx.answerCbQuery();
+  await ctx.reply(
+    '📝 नया नियम इस फॉर्मेट में भेजें:\n\n' +
+    '`पुरान_शब्द -> नया_शब्द`\n\n' +
+    'उदाहरण:\n' +
+    '• `MyOldTag -> MyNewTag`\n' +
+    '• अगर किसी शब्द को सिर्फ हटाना है: `PromoWord ->`',
+    { parse_mode: 'Markdown' }
+  );
+});
+
+bot.action('rep_clear', async (ctx) => {
+  const uid = String(ctx.from.id);
+  await Setting.updateOne({ ownerId: uid }, { $set: { replaceRules: [] } });
+  await ctx.answerCbQuery('सभी Replace Rules हटा दिए गए!');
+  await ctx.editMessageText('✅ आपके अकाउंट के सभी Replace Rules साफ़ कर दिए गए हैं।');
 });
 
 bot.on('text', async (ctx, next) => {
@@ -337,8 +391,9 @@ bot.on('text', async (ctx, next) => {
         '6️⃣ पुराने डेटा (Old Posts) में से क्या-क्या उठाना है?',
         Markup.inlineKeyboard([
           [Markup.button.callback('🎥 सिर्फ़ Video', 'wiz_old_video'), Markup.button.callback('🖼 सिर्फ़ Photo', 'wiz_old_photo')],
-          [Markup.button.callback('📁 सिर्फ़ File', 'wiz_old_file'), Markup.button.callback('🎥+🖼 Video + Photo', 'wiz_old_video_photo')],
-          [Markup.button.callback('📦 सब कुछ (V+P+F)', 'wiz_old_all'), Markup.button.callback('⏭ पुराना Skip करें', 'wiz_old_skip')]
+          [Markup.button.callback('📁 सिर्फ़ File/PDF', 'wiz_old_file'), Markup.button.callback('📝 सिर्फ़ Text Msg', 'wiz_old_text')],
+          [Markup.button.callback('🎥+🖼 Video + Photo', 'wiz_old_video_photo'), Markup.button.callback('📦 सब कुछ (Media+Text)', 'wiz_old_all')],
+          [Markup.button.callback('⏭ पुराना Skip करें', 'wiz_old_skip')]
         ])
       );
     }
@@ -375,6 +430,27 @@ bot.on('text', async (ctx, next) => {
       wizardState.delete(uid);
       return ctx.reply(`✅ Custom Size Limit ${mb} MB सेट कर दी गई है!`);
     }
+
+    if (state.step === 'replace_rule') {
+      if (!text.includes('->')) {
+        return ctx.reply('⚠️ गलत फॉर्मेट! कृपया `->` का इस्तेमाल करें, जैसे:\n`OldWord -> NewWord`', { parse_mode: 'Markdown' });
+      }
+      const [rawTarget, ...rest] = text.split('->');
+      const target = rawTarget.trim();
+      const replacement = rest.join('->').trim();
+
+      if (!target) {
+        return ctx.reply(' खाली नहीं हो सकता। दोबारा भेजें:');
+      }
+
+      await Setting.updateOne(
+        { ownerId: uid },
+        { $push: { replaceRules: { target, replacement } } },
+        { upsert: true }
+      );
+      wizardState.delete(uid);
+      return ctx.reply(`✅ Rule सेव हो गया!\n\`${target}\`  ➡️  \`${replacement || '(हटा दें)'}\``, { parse_mode: 'Markdown' });
+    }
   } catch (err) {
     return ctx.reply(`❌ त्रुटि: ${err.message}\nकृपया सही जानकारी भेजें या दोबारा प्रयास करें।`);
   }
@@ -399,8 +475,9 @@ bot.action(/^wiz_old_(.+)$/, async (ctx) => {
     '7️⃣ भविष्य में आने वाली नई पोस्ट (Live Posts) के लिए क्या नियम रखना है?',
     Markup.inlineKeyboard([
       [Markup.button.callback('🎥 सिर्फ़ Video', 'wiz_fut_video'), Markup.button.callback('🖼 सिर्फ़ Photo', 'wiz_fut_photo')],
-      [Markup.button.callback('📁 सिर्फ़ File', 'wiz_fut_file'), Markup.button.callback('🎥+🖼 Video + Photo', 'wiz_fut_video_photo')],
-      [Markup.button.callback('📦 सब कुछ (V+P+F)', 'wiz_fut_all'), Markup.button.callback('🛑 लाइव बंद रखें', 'wiz_fut_off')]
+      [Markup.button.callback('📁 सिर्फ़ File/PDF', 'wiz_fut_file'), Markup.button.callback('📝 सिर्फ़ Text Msg', 'wiz_fut_text')],
+      [Markup.button.callback('🎥+🖼 Video + Photo', 'wiz_fut_video_photo'), Markup.button.callback('📦 सब कुछ (Media+Text)', 'wiz_fut_all')],
+      [Markup.button.callback('🛑 लाइव बंद रखें', 'wiz_fut_off')]
     ])
   );
 });
@@ -454,7 +531,6 @@ bot.action(/^wiz_res_(.+)$/, async (ctx) => {
   );
 });
 
-// 4. /manage डैशबोर्ड (Updated with Completed / Pending / Failed stats + Permanent Grouping toggle)
 bot.command('manage', async (ctx) => {
   const uid = String(ctx.from.id);
   const channels = await Channel.find({ ownerId: uid });
@@ -528,7 +604,7 @@ bot.action(/^mng_grp_(.+)$/, async (ctx) => {
     ch.useGrouping ? '📦 Grouping ON (Album में जाएगी)' : '🔀 Grouping OFF (हमेशा 1-by-1 जाएगी)'
   );
   return ctx.editMessageText(
-    `✅ ${ch.sourceTitle} के लिए Grouping अब **${ch.useGrouping ? 'ON (Album)' : 'OFF (1-by-1)'}** हो गई है। /manage से वापस देखें।`
+    `✅ ${ch.sourceTitle} के लिए Grouping अब **${ch.useGrouping ? 'ON (Album)' : 'OFF (1-by-1)'}** हो गई है। /manage से वापस देखें。`
   );
 });
 
@@ -555,7 +631,6 @@ bot.action(/^mng_del_(.+)$/, async (ctx) => {
   await ctx.editMessageText('🗑 चैनल को लिस्ट से हटा दिया गया है।');
 });
 
-// 5. /status लाइव प्रोग्रेस, ग्रुप ट्रैकर, Skip, Ungroup और Direct Link
 bot.command('status', async (ctx) => {
   try {
     const uid = String(ctx.from.id);
@@ -622,7 +697,6 @@ bot.action('ungroup_current_dl', async (ctx) => {
   );
 });
 
-// 6. /failed पोस्ट ट्रैकर
 bot.command('failed', async (ctx) => {
   const uid = String(ctx.from.id);
   const failedList = await FailedPost.find({ ownerId: uid }).limit(5);
@@ -654,14 +728,14 @@ bot.command('failed', async (ctx) => {
 
 bot.action(/^fail_del_(.+)$/, async (ctx) => {
   await FailedPost.findByIdAndDelete(ctx.match[1]);
-  await ctx.editMessageText('🗑 इस Failed पोस्ट को सूची से हटा दिया गया।');
+  await ctx.editMessageText('🗑 इस Failed पोस्ट को सूची से हटा दिया गया。');
 });
 
 bot.action(/^fail_retry_(.+)$/, async (ctx) => {
   const uid = String(ctx.from.id);
   const item = await FailedPost.findById(ctx.match[1]);
   const client = userClients.get(uid);
-  if (!item || !client) return ctx.answerCbQuery('डेटा या क्लाइंट उपलब्ध नहीं है।');
+  if (!item || !client) return ctx.answerCbQuery('डेटा या क्लाइंट उपलब्ध नहीं है。');
 
   await ctx.editMessageText('⏳ पुनः डाउनलोड और अपलोड करने की कोशिश जारी है...');
   try {
@@ -700,7 +774,6 @@ bot.action(/^fail_retry_(.+)$/, async (ctx) => {
   }
 });
 
-// 7. /export_backup
 bot.command('export_backup', async (ctx) => {
   const uid = String(ctx.from.id);
   if (uid !== OWNER_ID) return ctx.reply('⛔ केवल Owner के लिए।');
@@ -715,13 +788,12 @@ bot.command('export_backup', async (ctx) => {
   await fs.remove(filePath);
 });
 
-// 8. /reindex
 bot.command('reindex', async (ctx) => {
   const uid = String(ctx.from.id);
   if (uid !== OWNER_ID) return ctx.reply('⛔ केवल Owner के लिए।');
   const client = userClients.get(uid);
   const channels = await Channel.find({ ownerId: uid });
-  if (!client || channels.length === 0) return ctx.reply('❌ कोई Target चैनल नहीं मिला।');
+  if (!client || channels.length === 0) return ctx.reply(' नहीं मिला。');
 
   await ctx.reply('🔄 Target चैनलों को स्कैन करके Mini-App Catalog दोबारा बनाया जा रहा है...');
   const uniqueTargets = [...new Set(channels.map((c) => c.targetId))];
@@ -748,7 +820,6 @@ bot.command('reindex', async (ctx) => {
   await ctx.reply(`✅ Re-index पूरा हुआ! कुल ${count} पोस्ट्स डेटाबेस में रीस्टोर हो गई हैं।`);
 });
 
-// 9. /stopall और /startall
 bot.command('stopall', async (ctx) => {
   const uid = String(ctx.from.id);
   await Setting.updateOne({ ownerId: uid }, { isGlobalPaused: true }, { upsert: true });
@@ -761,7 +832,6 @@ bot.command('startall', async (ctx) => {
   await ctx.reply('▶️ सिस्टम दोबारा चालू कर दिया गया है!');
 });
 
-// बॉट को क्रैश होने से बचाने के लिए ग्लोबल एरर हैंडलर
 bot.catch((err, ctx) => {
   console.error('⚠️ Bot Error:', err.message);
 });
