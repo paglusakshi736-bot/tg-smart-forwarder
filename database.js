@@ -2,13 +2,12 @@ const mongoose = require('mongoose');
 
 async function connectDB(mongoUri) {
   if (!mongoUri) {
-    throw new Error('❌ MONGO_URI नहीं मिला! कृपया Render Environment Variables में MONGO_URI डालें।');
+    throw new Error('❌ MONGO_URI नहीं मिला! कृपया Environment Variables में MONGO_URI डालें।');
   }
   await mongoose.connect(mongoUri);
   console.log('✅ MongoDB Atlas से सफलतापूर्वक कनेक्ट हो गया!');
 }
 
-// 1. User Schema (Owner + Future Multi-User & In-App OTP Session)
 const userSchema = new mongoose.Schema({
   ownerId: { type: String, required: true, unique: true },
   sessionString: { type: String, default: '' },
@@ -17,18 +16,22 @@ const userSchema = new mongoose.Schema({
   createdAt: { type: Date, default: Date.now }
 });
 
-// 2. Global Settings Schema (Custom Footer, Blacklist, Backup Vault & Pause)
 const settingSchema = new mongoose.Schema({
   ownerId: { type: String, required: true, unique: true },
   mainChannelLink: { type: String, default: '' },
   backupChannelLink: { type: String, default: '' },
   footerNote: { type: String, default: '' },
   blacklistWords: { type: [String], default: [] },
+  replaceRules: [
+    {
+      target: { type: String, required: true },
+      replacement: { type: String, default: '' }
+    }
+  ],
   backupVaultId: { type: String, default: '' },
   isGlobalPaused: { type: Boolean, default: false }
 });
 
-// 3. Channel Mapping Schema (/add द्वारा जोड़े गए चैनल्स)
 const channelSchema = new mongoose.Schema({
   ownerId: { type: String, required: true, index: true },
   sourceId: { type: String, required: true },
@@ -52,7 +55,6 @@ const channelSchema = new mongoose.Schema({
   createdAt: { type: Date, default: Date.now }
 });
 
-// 4. Pass 2 Reserved Tasks Schema (Restricted पोस्ट के रिजर्व सीक्वेंस नंबर)
 const reservedTaskSchema = new mongoose.Schema({
   ownerId: { type: String, required: true, index: true },
   channelDbId: { type: mongoose.Schema.Types.ObjectId, ref: 'Channel' },
@@ -68,7 +70,6 @@ const reservedTaskSchema = new mongoose.Schema({
   createdAt: { type: Date, default: Date.now }
 });
 
-// 5. Failed Posts Tracker (/failed कमांड के लिए)
 const failedPostSchema = new mongoose.Schema({
   ownerId: { type: String, required: true, index: true },
   channelDbId: { type: mongoose.Schema.Types.ObjectId, ref: 'Channel' },
@@ -85,7 +86,6 @@ const failedPostSchema = new mongoose.Schema({
   createdAt: { type: Date, default: Date.now }
 });
 
-// 6. Duplicate Prevention Schema (एक ही फ़ाइल दोबारा न जाए)
 const dedupSchema = new mongoose.Schema({
   ownerId: { type: String, required: true },
   targetId: { type: String, required: true },
@@ -93,7 +93,6 @@ const dedupSchema = new mongoose.Schema({
 });
 dedupSchema.index({ ownerId: 1, targetId: 1, fileKey: 1 }, { unique: true });
 
-// 7. Ultra-Light Mini-App Catalog (~150 Bytes/post)
 const catalogSchema = new mongoose.Schema({
   ownerId: { type: String, required: true, index: true },
   msgIds: { type: [Number], required: true },
