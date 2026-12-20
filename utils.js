@@ -1,9 +1,13 @@
 const crypto = require('crypto');
 
-// 1. मीडिया टाइप फ़िल्टर (video, photo, file, video_photo, all, off, skip)
 function matchMediaFilter(msg, filterRule) {
   if (!filterRule || filterRule === 'off' || filterRule === 'skip') return false;
-  if (!msg || !msg.media) return false;
+  if (!msg) return false;
+
+  const isTextOnly = Boolean(!msg.media && msg.message && msg.message.trim().length > 0);
+  if (filterRule === 'text') return isTextOnly;
+
+  if (!msg.media) return filterRule === 'all' && isTextOnly;
 
   const isPhoto = Boolean(msg.photo);
   const doc = msg.document;
@@ -23,12 +27,10 @@ function matchMediaFilter(msg, filterRule) {
   return false;
 }
 
-// 2. एल्बम या पोस्ट में कम से कम एक मीडिया फ़िल्टर से मैच हो रहा है या नहीं
 function groupMatchesFilter(messages, filterRule) {
   return (messages || []).some((m) => matchMediaFilter(m, filterRule));
 }
 
-// 3. डुप्लीकेट चेक करने के लिए यूनीक फ़ाइल की (File Key)
 function extractFileKey(msg) {
   if (!msg || !msg.media) return null;
   if (msg.document) {
@@ -47,7 +49,6 @@ function extractFileKey(msg) {
   return `msg_${textHash}`;
 }
 
-// 4. मीडिया का साइज़ (MB में) और Mini-App मेटाडेटा निकालना
 function getMediaInfo(msg) {
   if (!msg) return { type: 'T', sizeMB: 0, meta: 'T|0|0MB' };
 
@@ -74,23 +75,28 @@ function getMediaInfo(msg) {
   return { type: 'F', sizeMB: 0, meta: 'F|0|0MB' };
 }
 
-// 5. पुराना @username, लिंक और Blacklist शब्द हटाकर क्लीन कैप्शन बनाना
-function cleanCaptionText(rawText, blacklistWords = []) {
+function cleanCaptionText(rawText, blacklistWords = [], replaceRules = []) {
   if (!rawText) return '';
   let text = String(rawText);
 
-  // @username और t.me / http लिंक हटाएं
+  if (Array.isArray(replaceRules) && replaceRules.length > 0) {
+    for (const rule of replaceRules) {
+      if (!rule || !rule.target) continue;
+      const escapedTarget = String(rule.target).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const replacement = rule.replacement !== undefined ? String(rule.replacement) : '';
+      text = text.replace(new RegExp(escapedTarget, 'gi'), replacement);
+    }
+  }
+
   text = text.replace(/@[a-zA-Z0-9_]{3,}/g, '');
   text = text.replace(/(https?:\/\/|t\.me\/)\S+/gi, '');
 
-  // Blacklist शब्द हटाएं
   for (const word of blacklistWords) {
     if (!word) continue;
-    const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const escaped = String(word).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     text = text.replace(new RegExp(escaped, 'gi'), '');
   }
 
-  // अतिरिक्त खाली लाइनें और स्पेस साफ़ करें
   text = text
     .split('\n')
     .map((line) => line.trim())
@@ -101,7 +107,6 @@ function cleanCaptionText(rawText, blacklistWords = []) {
   return text;
 }
 
-// 6. सीक्वेंस टैग + क्लीन कैप्शन + कस्टम फुटर जोड़ना
 function buildFinalCaption({
   useSequence,
   shortCode,
@@ -119,7 +124,11 @@ function buildFinalCaption({
     parts.push(`#${shortCode} (Restricted Download)`);
   }
 
-  const cleaned = cleanCaptionText(rawCaption, settings?.blacklistWords || []);
+  const cleaned = cleanCaptionText(
+    rawCaption,
+    settings?.blacklistWords || [],
+    settings?.replaceRules || []
+  );
   if (cleaned) {
     parts.push(cleaned);
   }
@@ -142,7 +151,6 @@ function buildFinalCaption({
   return parts.join('\n\n').slice(0, 1020);
 }
 
-// 7. Telegram FloodWait एरर को संभालना
 async function safeTelegramCall(fn, onCooldownUpdate) {
   while (true) {
     try {
