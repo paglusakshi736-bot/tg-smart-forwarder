@@ -215,6 +215,26 @@ bot.command('setbackup', async (ctx) => {
   await ctx.reply('🔐 अपने Private Backup Vault Channel की ID भेजें (जैसे -100987654321):');
 });
 
+bot.command('approve', async (ctx) => {
+  if (String(ctx.from.id) !== OWNER_ID) {
+    return ctx.reply('⛔ यह कमांड केवल Owner के लिए है।');
+  }
+  const targetId = ctx.message.text.split(' ')[1];
+  if (!targetId) {
+    return ctx.reply('⚠️ सही तरीका: /approve <user_id>\nउदाहरण: /approve 123456789');
+  }
+  try {
+    await User.findOneAndUpdate(
+      { ownerId: String(targetId) },
+      { ownerId: String(targetId), isApproved: true, plan: 'free' },
+      { upsert: true, new: true }
+    );
+    return ctx.reply(`✅ यूज़र ${targetId} को अप्रूव कर दिया गया है! अब वे बॉट यूज़ कर सकते हैं।`);
+  } catch (err) {
+    return ctx.reply(`❌ एरर: ${err.message}`);
+  }
+});
+
 bot.command('replace', async (ctx) => {
   const uid = String(ctx.from.id);
   const settings = await Setting.findOneAndUpdate(
@@ -440,7 +460,7 @@ bot.on('text', async (ctx, next) => {
       const replacement = rest.join('->').trim();
 
       if (!target) {
-        return ctx.reply(' खाली नहीं हो सकता। दोबारा भेजें:');
+        return ctx.reply('⚠️ Target शब्द खाली नहीं हो सकता। दोबारा भेजें:');
       }
 
       await Setting.updateOne(
@@ -793,7 +813,7 @@ bot.command('reindex', async (ctx) => {
   if (uid !== OWNER_ID) return ctx.reply('⛔ केवल Owner के लिए।');
   const client = userClients.get(uid);
   const channels = await Channel.find({ ownerId: uid });
-  if (!client || channels.length === 0) return ctx.reply(' नहीं मिला。');
+  if (!client || channels.length === 0) return ctx.reply('⚠️ कोई कनेक्टेड क्लाइंट या चैनल नहीं मिला।');
 
   await ctx.reply('🔄 Target चैनलों को स्कैन करके Mini-App Catalog दोबारा बनाया जा रहा है...');
   const uniqueTargets = [...new Set(channels.map((c) => c.targetId))];
