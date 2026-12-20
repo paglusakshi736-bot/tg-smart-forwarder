@@ -234,6 +234,36 @@ bot.command('approve', async (ctx) => {
     return ctx.reply(`❌ एरर: ${err.message}`);
   }
 });
+bot.command('setuserbackup', async (ctx) => {
+  if (String(ctx.from.id) !== OWNER_ID) {
+    return ctx.reply('⛔ यह कमांड केवल Owner के लिए है।');
+  }
+
+  const args = ctx.message.text.trim().split(/\s+/);
+  const targetUserId = args[1];
+  const vaultChannelId = args[2];
+
+  if (!targetUserId || !vaultChannelId) {
+    return ctx.reply(
+      '⚠️ सही तरीका: /setuserbackup <user_id> <channel_id>\n' +
+      'उदाहरण: /setuserbackup 6254002212 -1001234567890'
+    );
+  }
+
+  try {
+    await Setting.findOneAndUpdate(
+      { ownerId: String(targetUserId) },
+      { $set: { backupVaultId: String(vaultChannelId) } },
+      { upsert: true, new: true }
+    );
+    return ctx.reply(
+      `✅ यूज़र ${targetUserId} के लिए Backup Vault Channel सेट हो गया:\n${vaultChannelId}`
+    );
+  } catch (err) {
+    return ctx.reply(`❌ एरर: ${err.message}`);
+  }
+});
+
 
 bot.command('replace', async (ctx) => {
   const uid = String(ctx.from.id);
