@@ -79,14 +79,23 @@ function cleanCaptionText(rawText, blacklistWords = [], replaceRules = []) {
   if (!rawText) return '';
   let text = String(rawText);
 
-  if (Array.isArray(replaceRules) && replaceRules.length > 0) {
+    if (Array.isArray(replaceRules) && replaceRules.length > 0) {
     for (const rule of replaceRules) {
       if (!rule || !rule.target) continue;
-      const escapedTarget = String(rule.target).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const replacement = rule.replacement !== undefined ? String(rule.replacement) : '';
-      text = text.replace(new RegExp(escapedTarget, 'gi'), replacement);
+      const rawTarget = String(rule.target);
+
+      // Agar target mein .* ho toh uske aage ki poori line match kare
+      if (rawTarget.includes('.*')) {
+        const prefix = rawTarget.split('.*')[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        text = text.replace(new RegExp(prefix + '.*', 'gi'), replacement);
+      } else {
+        const escapedTarget = rawTarget.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        text = text.replace(new RegExp(escapedTarget, 'gi'), replacement);
+      }
     }
   }
+
 
   text = text.replace(/@[a-zA-Z0-9_]{3,}/g, '');
   text = text.replace(/(https?:\/\/|t\.me\/)\S+/gi, '');
