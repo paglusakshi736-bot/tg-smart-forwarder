@@ -98,6 +98,8 @@ function cleanCaptionText(rawText, blacklistWords = [], replaceRules = []) {
 
 
   text = text.replace(/@[a-zA-Z0-9_]{3,}/g, '');
+  text = text.replace(/@\S+/g, '');
+  text = text.replace(/#\S+/g, '');
   text = text.replace(/(https?:\/\/|t\.me\/)\S+/gi, '');
 
   for (const word of blacklistWords) {
